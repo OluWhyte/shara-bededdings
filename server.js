@@ -1,0 +1,244 @@
+const express = require('express');
+const bodyParser = require('body-parser');
+const cors = require('cors');
+const { createClient } = require('@supabase/supabase-js');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.use(cors());
+app.use(bodyParser.json());
+app.use(bodyParser.urlencoded({ extended: true }));
+
+const supabase = createClient(
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_ANON_KEY
+);
+
+// Health check
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// Categories endpoint
+app.get('/api/categories', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('categories')
+      .select('*')
+      .order('sort_order');
+    if (error) throw error;
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Products list endpoint
+app.get('/api/products', async (req, res) => {
+  try {
+    let query = supabase.from('products').select('*, categories (name, slug)');
+    const category = req.query.category;
+    if (category) query = query.eq('category_id', category);
+    const search = req.query.search;
+    if (search) query = query.or(`name.ilike.%${search}%,description.ilike.%${search}%`);
+    const { data, error } = await query.order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Product detail endpoint
+app.get('/api/products/:slug', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('products')
+      .select('*, categories (name, slug), product_images (*)')
+      .eq('slug', req.params.slug)
+      .single();
+    if (error) throw error;
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Cart endpoints
+app.get('/api/cart', async (req, res) => {
+  try {
+    const { userId } = req.query;
+    let query = supabase.from('cart_items').select('*, products (*)');
+    if (userId) query = query.eq('user_id', userId);
+    const { data, error } = await query;
+    if (error) throw error;
+    res.json(data || []);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/cart', async (req, res) => {
+  try {
+    const { product_id, quantity, selected_options, user_id } = req.body;
+    const { data: existing } = await supabase
+      .from('cart_items')
+      .select('*')
+      .eq('product_id', product_id)
+      .maybeSingle();
+    if (existing && user_id) {
+      const { data, error } = await supabase
+        .from('cart_items')
+        .update({ quantity: existing.quantity + (quantity || 1) })
+        .eq('id', existing.id)
+        .select()
+        .single();
+      if (error) throw error;
+      res.json(data);
+    } else {
+      const { data, error } = await supabase
+        .from('cart_items')
+        .insert({ product_id, quantity: quantity || 1, selected_options, user_id })
+        .select()
+        .single();
+      if (error) throw error;
+      res.json(data);
+    }
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.delete('/api/cart/:item_id', async (req, res) => {
+  try {
+    const { error } = await supabase
+      .from('cart_items')
+      .delete()
+      .eq('id', req.params.item_id);
+    if (error) throw error;
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Orders endpoint
+app.post('/api/orders', async (req, res) => {
+  try {
+    const {
+      user_id, email, phone,
+      shipping_address, billing_address,
+      payment_method, stripe_payment_id,
+      items, subtotal, tax, shipping, total
+    } = req.body;
+    const { data: order, error: orderError } = await supabase
+      .from('orders')
+      .insert({
+        user_id, email, phone,
+        status: 'pending',
+        payment_status: payment_method ? 'pending' : 'pending',
+        subtotal, tax, shipping, total,
+        shipping_address, billing_address,
+        payment_method, stripe_payment_id
+      })
+      .select()
+      .single();
+    if (orderError) throw orderError;
+    if (items && items.length > 0) {
+      const orderItems = items.map(item => (
+        { order_id: order.id, product_id: item.product_id, quantity: item.quantity, price: item.price, selected_options: item.selected_options }
+      ));
+      const { error: itemsError } = await supabase
+        .from('order_items')
+        .insert(orderItems);
+      if (itemsError) throw itemsError;
+    }
+    if (user_id) {
+      await supabase.from('cart_items').delete().eq('user_id', user_id);
+    }
+    res.json({ success: true, order });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Orders by user endpoint
+app.get('/api/orders/:userId', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('orders')
+      .select('*, order_items (*, products (*))')
+      .eq('user_id', req.params.userId)
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Reviews endpoints
+app.get('/api/products/:productId/reviews', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('reviews')
+      .select('*, profiles (full_name)')
+      .eq('product_id', req.params.productId)
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/reviews', async (req, res) => {
+  try {
+    const { product_id, rating, title, review_text, user_id } = req.body;
+    const { data, error } = await supabase
+      .from('reviews')
+      .insert({ product_id, rating, title, review_text, user_id })
+      .select()
+      .single();
+    if (error) throw error;
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Size guide endpoint
+app.get('/api/size-guide', async (req, res) => {
+  try {
+    const { category } = req.query;
+    let query = supabase.from('size_guide');
+    if (category) query = query.eq('product_category', category);
+    const { data, error } = await query.order('created_at');
+    if (error) throw error;
+    res.json(data || []);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Material info endpoint
+app.get('/api/material-info', async (req, res) => {
+  try {
+    const { material } = req.query;
+    let query = supabase.from('material_info');
+    if (material) query = query.eq('material_name', material);
+    const { data, error } = await query.order('created_at');
+    if (error) throw error;
+    res.json(data || []);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log('Shara Beddings API running on port ' + PORT);
+  console.log('Environment: ' + (process.env.NODE_ENV || 'development'));
+});
+
+module.exports = app;

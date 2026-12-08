@@ -66,7 +66,7 @@ only). Optional `?search=` matches `name` or `sku`.
 | `is_active` | boolean | no | accepts `true`/`false` or `"true"`/`"false"` |
 | `is_featured` | boolean | no | accepts `true`/`false` or `"true"`/`"false"` |
 | `care_instructions` | string | no | |
-| `image` | file | no | ≤ 5 MB, held in memory then streamed to Storage |
+| `image` | file | no | ≤ 4 MB (Vercel caps the request body at 4.5 MB), held in memory then streamed to Storage |
 
 ```bash
 TOKEN='<admin access token>'

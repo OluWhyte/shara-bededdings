@@ -1,0 +1,18 @@
+# Vercel build upload filter for the API project (repo root).
+# The storefront under frontend/ is deployed as a separate Vercel project with
+# "Root Directory" set to frontend/, so it is not needed in this build.
+
+frontend
+
+# SQL is applied with the Supabase CLI, never at runtime
+supabase
+*.sql
+
+# Never upload local secrets to a Vercel build
+.env
+.env.*
+*.env*
+
+# Docs and dev-only files
+*.md
+.vercel

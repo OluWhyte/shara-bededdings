@@ -15,10 +15,10 @@ const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY;
 
 if (!SUPABASE_URL || !SUPABASE_KEY) {
-  console.error(
-    'Missing SUPABASE_URL / SUPABASE_PUBLISHABLE_KEY. Copy .env.example to .env and fill it in.'
+  throw new Error(
+    'Missing SUPABASE_URL / SUPABASE_PUBLISHABLE_KEY. Set them in .env locally, ' +
+      'or in the Vercel project environment variables when deployed.'
   );
-  process.exit(1);
 }
 
 const CLIENT_OPTIONS = {
@@ -40,9 +40,13 @@ function clientFor(token) {
   });
 }
 
+// Vercel serverless functions reject any request body over 4.5 MB before the
+// function even runs, so the multipart limit stays under that. Bigger images
+// should be downscaled in the browser or uploaded straight to Supabase Storage
+// with the admin's own JWT (the storage policies already allow that).
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 }
+  limits: { fileSize: 4 * 1024 * 1024 }
 });
 
 app.use(cors());

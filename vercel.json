@@ -1,20 +1,14 @@
 {
-  "framework": "express",
+  "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
-    "api/*.js": {
+    "api/index.js": {
       "maxDuration": 30
     }
   },
-  "headers": [
+  "rewrites": [
     {
-      "source": "/api/:path*",
-      "headers": [
-        { "key": "Access-Control-Allow-Credentials", "value": "true" },
-        { "key": "Access-Control-Allow-Origin", "value": "*" }
-      ]
+      "source": "/(.*)",
+      "destination": "/api"
     }
-  ],
-  "routes": [
-    { "source": "/(.*)", "dest": "api/server.js" }
   ]
 }

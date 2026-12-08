@@ -17,8 +17,15 @@ Status: **provisioned and verified on 2026-12-08**.
 > This is a **separate project** from the existing `reloved` project
 > (`vvbvsrjfbxwuypahsjwt`). That project was not read from or written to.
 
-Credentials live in `.env` (git-ignored): `SUPABASE_URL`, `SUPABASE_ANON_KEY`,
-`SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_DB_PASSWORD`.
+Credentials live in two files, both git-ignored:
+
+| File | Contents | Loaded by |
+|---|---|---|
+| `.env` | `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` (no secrets — the publishable key is public by design) | `server.js` and the frontend |
+| `.env.migration` | `SUPABASE_DB_PASSWORD` | the Supabase CLI only, for schema/policy changes |
+
+There is deliberately **no `service_role` key anywhere**. See
+[Security model](#security-model) below.
 
 ## What was applied
 
@@ -31,6 +38,52 @@ Credentials live in `.env` (git-ignored): `SUPABASE_URL`, `SUPABASE_ANON_KEY`,
    - 7 indexes backing the API's filters.
    - The `product-images` storage bucket (public).
 3. `supabase/seed.sql` — 7 categories, 12 size-guide rows, 5 material care rows.
+4. `supabase/policies.sql` — **RLS on all 10 tables + `storage.objects`**, plus
+   the `public.is_admin()` helper and a `reviews.reviewer_name` column so public
+   review reads never touch `profiles`.
+
+## Security model
+
+The API never holds a privileged database credential. Every request builds a
+Supabase client carrying **the caller's own JWT**, so PostgREST runs it as that
+user and RLS decides every row. There is no code path that bypasses RLS.
+
+| Identity | How it is established | What RLS allows |
+|---|---|---|
+| `anon` | publishable key only, no token | read `categories`, active `products`, their `product_images`, `size_guide`, `material_info`, `reviews`. **No writes. No carts, orders or profiles.** |
+| `authenticated` (user) | `Authorization: Bearer <user JWT>` | the above, plus own `profiles` row, own `cart_items`, own `orders` + `order_items`, insert own `reviews`. Cannot touch the catalogue or another user's rows. |
+| `admin` | same JWT whose `app_metadata.role = "admin"` | full write on the catalogue, all orders, all profiles, storage uploads |
+
+`public.is_admin()` reads the **signed JWT claim**, not a table:
+
+```sql
+select coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') = 'admin';
+```
+
+That is deliberate. A `SECURITY DEFINER` lookup on `profiles` would both recurse
+(policies on `profiles` selecting `profiles`) and constitute an RLS bypass. The
+claim is signed by Supabase Auth, so a user cannot forge or self-assign it.
+
+### Creating an admin
+
+The role lives in `app_metadata`, which only Supabase Auth can write — a user
+cannot promote themselves through the API.
+
+Dashboard (preferred): **Authentication → Users → [user] → Edit → App Metadata**
+
+```json
+{ "role": "admin" }
+```
+
+Or over SQL, for bootstrapping:
+
+```sql
+update auth.users
+set raw_app_meta_data = coalesce(raw_app_meta_data, '{}'::jsonb) || '{"role":"admin"}'::jsonb
+where email = 'you@example.com';
+```
+
+The user must sign in again before the new claim appears in their JWT.
 
 ## Reproducing / re-applying
 
@@ -38,14 +91,12 @@ The CLI is already linked to this project (`supabase/.temp/`, git-ignored).
 
 ```bash
 cd /Users/mac/.cline/data/workspaces/chat/shara-bededdings
+export SUPABASE_DB_PASSWORD="$(grep '^SUPABASE_DB_PASSWORD=' .env.migration | cut -d= -f2)"
 
-# Re-apply schema (idempotent — safe to run repeatedly)
-SUPABASE_DB_PASSWORD="$(grep SUPABASE_DB_PASSWORD .env | cut -d= -f2)" \
-  supabase db query --remote=dlnnvvnotebhcnhsnqxh -f supabase/schema.sql --yes
-
-# Re-seed reference data (idempotent)
-SUPABASE_DB_PASSWORD="$(grep SUPABASE_DB_PASSWORD .env | cut -d= -f2)" \
-  supabase db query --remote=dlnnvvnotebhcnhsnqxh -f supabase/seed.sql --yes
+# All three are idempotent - safe to run repeatedly, in this order
+supabase db query --remote=dlnnvvnotebhcnhsnqxh -f supabase/schema.sql   --yes
+supabase db query --remote=dlnnvvnotebhcnhsnqxh -f supabase/seed.sql     --yes
+supabase db query --remote=dlnnvvnotebhcnhsnqxh -f supabase/policies.sql --yes
 ```
 
 Always pass `--remote=dlnnvvnotebhcnhsnqxh` explicitly so a command can never
@@ -53,30 +104,44 @@ land on the `reloved` project by accident.
 
 ## Verified live
 
+Verified on 2026-12-08 against the running API, plus direct PostgREST calls that
+skip the API entirely to confirm RLS holds on its own.
+
 | Check | Result |
 |---|---|
-| `GET /api/health` | `{"status":"ok"}` |
 | `GET /api/categories` | 7 rows |
 | `GET /api/size-guide?category=Sheet Sets` | 5 rows |
 | `GET /api/material-info?material=Linen` | 1 row |
-| `POST /api/admin/products` (multipart + image) | created, `image_url` set |
-| `GET /api/products/:slug` | returns the product |
-| Uploaded image public URL | `200`, `image/png` |
-| `GET /api/admin/orders` | `[]` |
+| `GET /api/products` with no token | active products only |
+| Inactive product via anon | hidden |
+| Inactive product via admin | visible |
+| `GET /api/cart` with no token | `401` |
+| `GET /api/admin/products` with no token | `401` |
+| `GET /api/admin/products` as customer | `403` |
+| `POST /api/admin/products` as customer | `403` |
+| `POST /api/admin/products` as admin (multipart + image) | `201`, `image_url` set, object readable |
+| Direct `PATCH /rest/v1/products` as customer | `[]` — RLS blocked |
+| Direct `DELETE /rest/v1/products` as customer | `[]` — RLS blocked |
+| Direct `GET /rest/v1/orders` as anon | `[]` |
+| Direct `GET /rest/v1/profiles` as anon | `[]` |
+| Direct `GET /rest/v1/profiles` as admin | all rows |
+| `POST /api/cart` twice for same product | one row, quantities merged |
+| Admin reads a customer's cart | `0` rows |
+| `POST /api/orders` with `price: 0.01` in the body | server recomputed the real subtotal |
+| Direct `PATCH /rest/v1/orders` as owner | `[]` — status changes are admin-only |
+| `PUT /api/admin/orders/:id/status` as admin | `200` |
+| `PUT /api/admin/products/:id` with `{price}` only | other fields preserved |
 
-There is currently **one test product** (`test-egyptian-cotton-sheet-set`) in the
-database so the storefront has something to render. Delete it before launch:
-
-```sql
-delete from public.products where slug = 'test-egyptian-cotton-sheet-set';
-```
+All test users, products, orders, reviews and uploaded objects were deleted
+afterwards. The catalogue is empty and waiting for real inventory.
 
 ## Open items (not yet done)
 
-- **RLS is not enabled on any table.** Any holder of the anon key can read *and
-  write* via PostgREST. Enable RLS + policies before going public, and keep all
-  admin writes on the service-role key (which `server.js` now does).
-- **`/api/admin/*` has no authentication.** Anyone who finds the URL can delete
-  products and change orders.
-- Storage bucket is public — intended for product photos, but uploads still go
-  through the service-role key, so no write policy is needed.
+- **Guest checkout is not supported.** `cart_items` and `orders` require a
+  signed-in user, so checkout needs Supabase Auth on the frontend first.
+- **`POST /api/orders` is not atomic.** PostgREST has no multi-statement
+  transaction here: if the `order_items` insert fails the `orders` row remains.
+  Move order creation into a Postgres function (`security invoker`) to fix.
+- **Stock is not decremented** when an order is placed.
+- `product_images` gallery is never populated by the API; only
+  `products.image_url` is written.

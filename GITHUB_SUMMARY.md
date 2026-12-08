@@ -45,12 +45,15 @@ Vercel Frontend Deployment
 ## 🚀 Next Steps
 
 1. **Visit the repo:** https://github.com/OluWhyte/shara-bededdings
-2. **Set up Supabase** - Create project, run `supabase/schema.sql`
-3. **Configure environment variables** - `SUPABASE_URL`, `SUPABASE_ANON_KEY`
+2. **Set up Supabase** - Create project, run `supabase/schema.sql`, `supabase/seed.sql`, then **`supabase/policies.sql`** (RLS)
+3. **Configure environment variables** - `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` (never a service-role key)
 4. **Deploy to Vercel** - Import project, add env vars
 5. **Build frontend pages** - Product listing, detail, cart, checkout
 6. **Integrate payment** - Stripe or preferred provider
 7. **Add product inventory** and launch!
+
+> 🔐 Admin endpoints require a Supabase JWT with `app_metadata.role = "admin"`.
+> See `SUPABASE_SETUP.md` → "Creating an admin".
 
 ## 📦 API Endpoints (13 total)
 

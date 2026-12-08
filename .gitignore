@@ -1,3 +1,7 @@
 node_modules
 *.env*
 *.local
+.DS_Store
+
+# Supabase CLI link state
+supabase/.temp/

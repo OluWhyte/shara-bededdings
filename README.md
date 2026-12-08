@@ -73,6 +73,19 @@ Shara Beddings and Interiors
 | `GET /api/size-guide` | Size specifications |
 | `GET /api/material-info` | Care instructions by material |
 
+**Admin endpoints** (see `AdminPanel.md`):
+
+| Endpoint | Description |
+|----------|-------------|
+| `POST /api/admin/products` | Create product, multipart, optional `image` file → Storage |
+| `PUT /api/admin/products/:id` | Update product, optional new `image` |
+| `DELETE /api/admin/products/:id` | Delete product |
+| `GET /api/admin/orders` | All orders with items + product details |
+| `PUT /api/admin/orders/:id` | Update `status` / `payment_status` |
+
+> ⚠️ `/api/admin/*` is currently unauthenticated. Add an auth middleware before
+> exposing this API publicly.
+
 **Core Functionality:**
 - Product catalog with advanced filtering
 - Shopping cart (persistent via Supabase)

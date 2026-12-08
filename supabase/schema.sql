@@ -42,6 +42,7 @@ create table if not exists public.products (
   is_active boolean not null default true,
   is_featured boolean not null default false,
   care_instructions text,
+  image_url text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -135,3 +136,52 @@ create table if not exists public.reviews (
   verified_purchase boolean not null default false,
   created_at timestamptz not null default now()
 );
+
+-- ============================================================
+-- Idempotent upgrades (safe to re-run on an existing database)
+-- ============================================================
+
+-- Primary image for the product card (single-image convenience column).
+-- Full galleries still live in public.product_images.
+alter table public.products add column if not exists image_url text;
+
+-- Auto-maintain updated_at instead of relying on the client.
+create or replace function public.set_updated_at()
+returns trigger
+language plpgsql
+as $$
+begin
+  new.updated_at = now();
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_profiles_updated_at on public.profiles;
+create trigger trg_profiles_updated_at before update on public.profiles
+  for each row execute function public.set_updated_at();
+
+drop trigger if exists trg_products_updated_at on public.products;
+create trigger trg_products_updated_at before update on public.products
+  for each row execute function public.set_updated_at();
+
+drop trigger if exists trg_cart_items_updated_at on public.cart_items;
+create trigger trg_cart_items_updated_at before update on public.cart_items
+  for each row execute function public.set_updated_at();
+
+drop trigger if exists trg_orders_updated_at on public.orders;
+create trigger trg_orders_updated_at before update on public.orders
+  for each row execute function public.set_updated_at();
+
+-- Indexes for the filters the API actually uses.
+create index if not exists idx_products_category on public.products (category_id);
+create index if not exists idx_products_active_created on public.products (is_active, created_at desc);
+create index if not exists idx_product_images_product on public.product_images (product_id);
+create index if not exists idx_orders_user on public.orders (user_id);
+create index if not exists idx_orders_created on public.orders (created_at desc);
+create index if not exists idx_cart_items_user on public.cart_items (user_id);
+create index if not exists idx_reviews_product on public.reviews (product_id);
+
+-- Public storage bucket used by the admin product endpoints (server.js).
+insert into storage.buckets (id, name, public)
+values ('product-images', 'product-images', true)
+on conflict (id) do update set public = excluded.public;

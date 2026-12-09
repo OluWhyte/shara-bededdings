@@ -128,18 +128,29 @@ that user and Row Level Security decides every row. Nothing bypasses RLS.
 
 ## 🌐 Frontend (Next.js)
 
-**Setup:** `frontend/` directory with Next.js 14+
-- `next.config.ts` - Configures Supabase storage domains
-- `src/pages/index.tsx` - Homepage with product grid
-- Ready for full frontend development
+`frontend/` is a Next.js 16 **Pages Router** app with TypeScript and Tailwind v4.
 
-**Key Pages to Build:**
-1. Homepage - Featured products, categories
-2. Product Listing Page - Filtered by category/price
-3. Product Detail Page - With images, size guide, materials
-4. Cart Page - Persistent shopping cart
-5. Checkout Page - Order processing
-6. Account Page - Order history, profile management
+| File | Purpose |
+|---|---|
+| `src/pages/_app.tsx` | Shell: `<AuthProvider>`, `Nav`, global stylesheet |
+| `src/pages/index.tsx` | Shop: hero, category chips, product grid (public API) |
+| `src/pages/product/[slug].tsx` | Detail: gallery, attributes, stock, reviews, add-to-cart |
+| `src/pages/cart.tsx` | Cart: quantity changes, remove, subtotal (requires login) |
+| `src/pages/login.tsx` | Sign in / sign up via Supabase Auth |
+| `src/lib/api.ts` | Typed `fetch` wrapper (`apiFetch`, `ApiError`, `formatPrice`) |
+| `src/lib/supabase.ts` | Browser Supabase client (publishable key + auth only) |
+| `src/lib/auth.tsx` | `useAuth()`: session, role, `signIn`/`signUp`/`signOut`, `authedFetch` |
+
+Two things are deliberate:
+
+- **The storefront never reads the database directly.** Every catalogue, cart and
+  order call goes through the Express API with the user's access token, so one
+  set of RLS rules covers both clients.
+- **Photos are plain `<img>` tags**, not `next/image`, so the free Vercel
+  image-optimizer quota is not spent on a fixed catalogue.
+
+**Still to build:** checkout (`POST /api/orders`), order history, and an admin UI
+for products.
 
 ## 🚀 Deployment on Vercel
 
@@ -191,13 +202,15 @@ milliseconds.
 |---|---|
 | Framework Preset | **Next.js** |
 | Root Directory | `frontend` |
+| Environment variables | `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, `NEXT_PUBLIC_CURRENCY` |
 
-⚠️ The storefront is **not deployable yet**: `frontend/package.json` has no
-`dev`/`build`/`start` scripts, there is no `tsconfig.json`, `index.tsx` uses an
-invalid `Any[]` type, and no Tailwind is installed. Fix those first (see
-Remaining Known Issues), then set `NEXT_PUBLIC_API_URL` to Project 1's domain —
-`index.tsx` currently fetches relative `/api/...`, which would hit the frontend
-project instead of the API.
+`NEXT_PUBLIC_API_URL` must be Project 1's domain (`https://<api>.vercel.app`, no
+trailing slash). Without it the storefront falls back to
+`http://localhost:3001` and every request fails in the browser.
+
+CORS needs no configuration on either side: the API answers with
+`Access-Control-Allow-Origin: *` and authentication uses a bearer token rather
+than cookies, so no credentials are sent.
 
 ### Verifying a deploy
 
@@ -264,9 +277,49 @@ node server.js  # Or: npm start
 ### Frontend
 ```bash
 cd frontend
-npm install  # Installs next, react, react-dom
-npm run dev  # Runs on http://localhost:3000
+npm install
+cp env.example .env.local   # then fill in the two Supabase values
+npm run dev                 # http://localhost:3002
 ```
+
+### Running both together (dev)
+
+Start the API first, then the storefront. Ports are fixed in the scripts so the
+two never collide, and so they do not fight with other projects on port 3000:
+
+| Process | Command | URL |
+|---|---|---|
+| API | `npm run dev` (repo root) | http://localhost:3001 |
+| Storefront | `npm run dev` (in `frontend/`) | http://localhost:3002 |
+
+The API's port comes from `PORT` in the root `.env`. `frontend/.env.local` must
+point at it:
+
+```bash
+NEXT_PUBLIC_API_URL=http://localhost:3001
+NEXT_PUBLIC_SUPABASE_URL=https://<ref>.supabase.co
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_...
+NEXT_PUBLIC_CURRENCY=USD
+```
+
+Only `NEXT_PUBLIC_*` variables reach the browser, and all four are safe to expose:
+the publishable key grants nothing beyond the `anon` role.
+
+**Sample catalogue rows.** The storefront shows an empty state until products
+exist. For local work you can load four placeholder products (all `sku` values
+start with `DEV-`):
+
+```bash
+supabase db query --remote=<ref> -f supabase/seed-dev-products.sql
+# remove them again:
+supabase db query --remote=<ref> "delete from public.products where sku like 'DEV-%'"
+```
+
+**Signing up.** Email confirmation is enabled on this project, so a new account
+must confirm its address before signing in. To skip that while testing, turn off
+*Authentication → Sign In / Providers → Confirm email* in the Supabase dashboard.
+Promote yourself to admin afterwards — see
+[SUPABASE_SETUP.md](./SUPABASE_SETUP.md#creating-an-admin).
 
 ### Supabase
 1. Create a project at supabase.com (this app uses `shara-bededdings`, ref
@@ -294,25 +347,28 @@ npm run dev  # Runs on http://localhost:3000
 
 ## 🛠️ Next Steps
 
-1. **Add Supabase Auth to the frontend** (login/signup) — carts and orders
-   require a signed-in user, since guests cannot write under RLS.
-2. **Promote your account to admin** so the admin API accepts your token.
-3. **Build frontend pages** (product listing, detail, cart, checkout)
-4. **Integrate payment provider** (Stripe or preferred)
-5. **Add product inventory** via `POST /api/admin/products`
-6. **Launch and iterate** based on customer feedback
+1. **Checkout page** — collect shipping address and call `POST /api/orders`,
+   then clear the cart. Do this together with the atomic-order work below.
+2. **Admin UI** — the admin API is complete but only reachable by `curl`; see
+   [AdminPanel.md](./AdminPanel.md).
+3. **Order history** — `GET /api/orders` is implemented and unused by the UI yet.
+4. **Integrate a payment provider** (Stripe or preferred).
+5. **Replace the `DEV-` placeholder products** with real stock and photos.
+6. **Launch and iterate** based on customer feedback.
 
 ## 📌 Remaining Known Issues
 
 - Checkout is authenticated-only; there is no guest checkout path.
 - `POST /api/orders` is not atomic (order insert + item insert are separate
-  requests to PostgREST) and does not decrement stock.
+  requests to PostgREST) and does not decrement stock. It also trusts the
+  browser for tax and shipping amounts (prices are recomputed server-side).
 - Image uploads through the API are capped at 4 MB by Vercel's request body
   limit; larger originals need a direct browser→Supabase Storage upload.
-- `frontend/src/pages/index.tsx` has an invalid `Any[]` type and malformed JSX;
-  the frontend has no Tailwind or `tsconfig.json` yet.
 - The `product_images` gallery table is never populated; only
-  `products.image_url` is written.
+  `products.image_url` is written, so the detail page shows one photo plus
+  whatever exists in that table.
+- Catalogue pages render client-side (no SSR/ISR), so product pages are not
+  independently indexable by search engines yet.
 
 ## 📞 Support
 

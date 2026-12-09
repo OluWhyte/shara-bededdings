@@ -274,6 +274,11 @@ npm install  # Installs express, pg, @supabase/supabase-js, etc.
 node server.js  # Or: npm start
 ```
 
+Open http://localhost:3001 and you get a JSON index of every route, grouped by
+who may call it. There is no HTML page at the API root by design — the storefront
+is a separate deployment, so `http://localhost:3001` is not meant to be browsed
+for products; that is http://localhost:3002.
+
 ### Frontend
 ```bash
 cd frontend

@@ -126,6 +126,50 @@ async function requireAdmin(req, res, next) {
   }
 }
 
+// Service index. The API has no HTML front door on purpose: the storefront is a
+// separate deployment, so hitting the bare host would otherwise show Express's
+// "Cannot GET /". This lists the routes instead.
+app.get('/', (req, res) => {
+  res.json({
+    service: 'Shara Beddings API',
+    status: 'ok',
+    storefront: process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3002',
+    endpoints: {
+      public: [
+        'GET /api/health',
+        'GET /api/categories',
+        'GET /api/products',
+        'GET /api/products/:slug',
+        'GET /api/products/:productId/reviews',
+        'GET /api/size-guide',
+        'GET /api/material-info'
+      ],
+      signedIn: [
+        'GET /api/me',
+        'PUT /api/me',
+        'GET /api/cart',
+        'POST /api/cart',
+        'PATCH /api/cart/:item_id',
+        'DELETE /api/cart/:item_id',
+        'POST /api/orders',
+        'GET /api/orders',
+        'GET /api/orders/:userId',
+        'POST /api/reviews'
+      ],
+      admin: [
+        'GET /api/admin/products',
+        'POST /api/admin/products',
+        'PUT /api/admin/products/:id',
+        'DELETE /api/admin/products/:id',
+        'GET /api/admin/orders',
+        'PUT /api/admin/orders/:id/status'
+      ]
+    },
+    auth: 'Send "Authorization: Bearer <supabase access token>" for signedIn and admin routes.',
+    docs: 'README.md'
+  });
+});
+
 // Health check
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
@@ -798,6 +842,15 @@ app.put('/api/admin/orders/:id/status', requireAdmin, async (req, res) => {
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
+});
+
+// Unknown /api/* path: answer in JSON so a typo does not look like the API is
+// down. Anything else gets Express's default 404.
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    error: `No route for ${req.method} ${req.originalUrl}`,
+    hint: 'GET / lists every endpoint.'
+  });
 });
 
 // Fallback error handler

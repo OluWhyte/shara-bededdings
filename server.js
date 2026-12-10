@@ -332,6 +332,32 @@ app.put('/api/me', requireAuth, async (req, res) => {
 });
 
 // Cart - always the caller's own rows, no user_id parameter accepted.
+//
+// A cart that cannot be fulfilled should never exist: capping here means a
+// customer finds out about a shortage while shopping, not after they have paid.
+async function cartStockProblem(db, productId, requested) {
+  const { data, error } = await db
+    .from('products')
+    .select('name, stock_quantity, is_active')
+    .eq('id', productId)
+    .maybeSingle();
+  if (error) throw error;
+  if (!data) return { status: 404, error: 'Product not found' };
+  if (!data.is_active) {
+    return { status: 409, error: `${data.name} is no longer available` };
+  }
+  if (requested > data.stock_quantity) {
+    return {
+      status: 409,
+      error:
+        data.stock_quantity > 0
+          ? `Only ${data.stock_quantity} of ${data.name} left in stock`
+          : `${data.name} is out of stock`
+    };
+  }
+  return null;
+}
+
 app.get('/api/cart', requireAuth, async (req, res) => {
   try {
     const { data, error } = await req.db
@@ -366,6 +392,9 @@ app.post('/api/cart', requireAuth, async (req, res) => {
     if (lookupError) throw lookupError;
 
     if (existing) {
+      const problem = await cartStockProblem(req.db, product_id, existing.quantity + amount);
+      if (problem) return res.status(problem.status).json({ error: problem.error });
+
       const { data, error } = await req.db
         .from('cart_items')
         .update({ quantity: existing.quantity + amount })
@@ -375,6 +404,9 @@ app.post('/api/cart', requireAuth, async (req, res) => {
       if (error) throw error;
       return res.json(data);
     }
+
+    const problem = await cartStockProblem(req.db, product_id, amount);
+    if (problem) return res.status(problem.status).json({ error: problem.error });
 
     const { data, error } = await req.db
       .from('cart_items')
@@ -399,10 +431,25 @@ app.patch('/api/cart/:item_id', requireAuth, async (req, res) => {
     if (!Number.isFinite(quantity) || quantity < 1) {
       return res.status(400).json({ error: 'quantity must be a positive integer' });
     }
+
+    // The row is scoped to the caller, so another customer's item id is simply
+    // "not found" rather than a permission error.
+    const { data: item, error: itemError } = await req.db
+      .from('cart_items')
+      .select('id, product_id')
+      .eq('id', req.params.item_id)
+      .eq('user_id', req.caller.user.id)
+      .maybeSingle();
+    if (itemError) throw itemError;
+    if (!item) return res.status(404).json({ error: 'Cart item not found' });
+
+    const problem = await cartStockProblem(req.db, item.product_id, quantity);
+    if (problem) return res.status(problem.status).json({ error: problem.error });
+
     const { data, error } = await req.db
       .from('cart_items')
       .update({ quantity })
-      .eq('id', req.params.item_id)
+      .eq('id', item.id)
       .eq('user_id', req.caller.user.id)
       .select()
       .maybeSingle();

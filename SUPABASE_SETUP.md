@@ -69,7 +69,14 @@ claim is signed by Supabase Auth, so a user cannot forge or self-assign it.
 The role lives in `app_metadata`, which only Supabase Auth can write — a user
 cannot promote themselves through the API.
 
-Dashboard (preferred): **Authentication → Users → [user] → Edit → App Metadata**
+Fastest path for a local account:
+
+```bash
+./scripts/promote-admin.sh you@example.com
+./scripts/admin-check.sh you@example.com '<password>'
+```
+
+Dashboard (equivalent): **Authentication → Users → [user] → Edit → App Metadata**
 
 ```json
 { "role": "admin" }
@@ -84,6 +91,30 @@ where email = 'you@example.com';
 ```
 
 The user must sign in again before the new claim appears in their JWT.
+
+### Profiles are created by a trigger
+
+`public.profiles` extends `auth.users`, and `cart_items.user_id` and
+`reviews.user_id` reference `profiles` — not `auth.users`. Without the
+`on_auth_user_created` trigger every cart insert fails with
+`cart_items_user_id_fkey` because a newly signed-up customer has no profile row.
+`schema.sql` now installs `public.handle_new_user()` (SECURITY DEFINER) plus a
+backfill for accounts that predate it.
+
+### Email confirmation
+
+`supabase/config.toml` declares `auth.email.enable_confirmations = false` and is
+applied with:
+
+```bash
+supabase config diff --remote=dlnnvvnotebhcnhsnqxh   # preview, one line changes
+supabase config push --remote=dlnnvvnotebhcnhsnqxh --yes
+```
+
+Leave it off while testing: with it on, each signup sends mail through Supabase's
+built-in sender, which is throttled to a couple of messages per hour and then
+answers `over_email_send_rate_limit`. Set it back to `true` before launch, or
+configure custom SMTP (Authentication → Emails) and keep it on.
 
 ## Reproducing / re-applying
 
@@ -131,9 +162,20 @@ skip the API entirely to confirm RLS holds on its own.
 | Direct `PATCH /rest/v1/orders` as owner | `[]` — status changes are admin-only |
 | `PUT /api/admin/orders/:id/status` as admin | `200` |
 | `PUT /api/admin/products/:id` with `{price}` only | other fields preserved |
+| Signup with `user_metadata.full_name` | profile row created by `on_auth_user_created` |
+| `POST /api/cart` as a fresh signup | `201` (previously `500`, no profile row) |
+| `PATCH /api/cart/:id` to `9999` with 24 in stock | `409 Only 24 ... left in stock` |
+| `PATCH`/`DELETE /api/cart/:id` on another user's item | `404`, row untouched |
+| `scripts/admin-check.sh` as customer / as admin | `403` / `200` on `/api/admin/*` |
 
-All test users, products, orders, reviews and uploaded objects were deleted
-afterwards. The catalogue is empty and waiting for real inventory.
+The last four rows were re-checked on 2026-12-09 after the profile trigger and the
+cart stock cap were added.
+
+Earlier rounds deleted all their test users, products, orders, reviews and
+uploaded objects afterwards. The only accounts now are the three
+`dev.*@shara-beddings.dev` throwaways described in the README, and the catalogue
+holds just the four `DEV-` placeholder products from
+`supabase/seed-dev-products.sql`.
 
 ## Open items (not yet done)
 

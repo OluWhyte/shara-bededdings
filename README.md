@@ -320,11 +320,33 @@ supabase db query --remote=<ref> -f supabase/seed-dev-products.sql
 supabase db query --remote=<ref> "delete from public.products where sku like 'DEV-%'"
 ```
 
-**Signing up.** Email confirmation is enabled on this project, so a new account
-must confirm its address before signing in. To skip that while testing, turn off
-*Authentication → Sign In / Providers → Confirm email* in the Supabase dashboard.
-Promote yourself to admin afterwards — see
-[SUPABASE_SETUP.md](./SUPABASE_SETUP.md#creating-an-admin).
+**Signing up.** Email confirmation is currently **off** for this project
+(`supabase/config.toml` declares `auth.email.enable_confirmations = false`, pushed
+with `supabase config push`). That removes the confirmation round-trip *and* the
+built-in sender's rate limit (a couple of messages per hour), which otherwise
+returns `over_email_send_rate_limit` after a few test signups. Set it back to
+`true` and push again before real customers arrive.
+
+Two throwaway accounts exist for testing:
+
+| Account | Role | Password |
+|---|---|---|
+| `dev.customer@shara-beddings.dev` | customer | `SharaDevTest123!` |
+| `dev.admin@shara-beddings.dev` | admin | `SharaDevTest123!` |
+
+They never receive mail, so they only work while confirmations are off. Remove
+them with `delete from auth.users where email like 'dev.%@shara-beddings.dev'`
+(profiles, carts and orders follow via `on delete cascade`).
+
+### Scripts
+
+| Script | What it does |
+|---|---|
+| `scripts/admin-check.sh <email> <password>` | Signs in the way the storefront does, reads the role out of the JWT, then calls the API with and without the token: public routes, `401` when signed out, `200`/`403` on `/api/admin/*`. Use it to prove a promotion worked. |
+| `scripts/promote-admin.sh <email>` | Sets `app_metadata.role = "admin"` for an existing account (same effect as the dashboard) and confirms it stuck. Sign out and back in afterwards — the claim is baked into the token at sign-in. |
+
+Both need the root `.env` (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`) and
+`.env.migration` (`SUPABASE_DB_PASSWORD`).
 
 ### Supabase
 1. Create a project at supabase.com (this app uses `shara-bededdings`, ref

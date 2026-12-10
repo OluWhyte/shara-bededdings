@@ -172,6 +172,48 @@ drop trigger if exists trg_orders_updated_at on public.orders;
 create trigger trg_orders_updated_at before update on public.orders
   for each row execute function public.set_updated_at();
 
+-- Every signup gets a profile row. public.profiles extends auth.users, and both
+-- cart_items.user_id and reviews.user_id reference it, so without this trigger a
+-- freshly signed-up customer has no profile and every cart insert fails with a
+-- foreign key violation.
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into public.profiles (id, full_name)
+  values (
+    new.id,
+    coalesce(
+      nullif(new.raw_user_meta_data->>'full_name', ''),
+      nullif(split_part(coalesce(new.email, ''), '@', 1), ''),
+      'customer'
+    )
+  )
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+-- Backfill accounts created before the trigger existed.
+insert into public.profiles (id, full_name)
+select
+  u.id,
+  coalesce(
+    nullif(u.raw_user_meta_data->>'full_name', ''),
+    nullif(split_part(coalesce(u.email, ''), '@', 1), ''),
+    'customer'
+  )
+from auth.users u
+where not exists (select 1 from public.profiles p where p.id = u.id)
+on conflict (id) do nothing;
+
 -- Indexes for the filters the API actually uses.
 create index if not exists idx_products_category on public.products (category_id);
 create index if not exists idx_products_active_created on public.products (is_active, created_at desc);

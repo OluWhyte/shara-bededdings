@@ -1,0 +1,11 @@
+# Declares only the settings this repo intentionally manages. `supabase config
+# push` leaves everything else untouched, so keep this file minimal.
+#
+# enable_confirmations = false applies to this development project only: without
+# it, every signup sends a confirmation email through Supabase's built-in sender,
+# which is rate limited to a couple of messages per hour. Turn it back on (true)
+# before real customers sign up.
+project_id = "shara-bededdings"
+
+[auth.email]
+enable_confirmations = false

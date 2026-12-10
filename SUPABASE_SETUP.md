@@ -121,7 +121,7 @@ configure custom SMTP (Authentication → Emails) and keep it on.
 The CLI is already linked to this project (`supabase/.temp/`, git-ignored).
 
 ```bash
-cd /Users/mac/.cline/data/workspaces/chat/shara-bededdings
+cd "/Users/mac/Documents/Shara Beddings"
 export SUPABASE_DB_PASSWORD="$(grep '^SUPABASE_DB_PASSWORD=' .env.migration | cut -d= -f2)"
 
 # All three are idempotent - safe to run repeatedly, in this order

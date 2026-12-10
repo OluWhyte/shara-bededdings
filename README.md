@@ -2,7 +2,10 @@
 
 ## � Project Initialization Complete
 
-Project folder created at: `/Users/mac/.cline/data/workspaces/chat/shara-bededdings`
+Project folder: `/Users/mac/Documents/Shara Beddings` (the path contains a space, so
+quote it in shell commands). This is the only copy — `~/.cline/data/workspaces/chat/
+shara-bededdings` is a symlink to it, kept so older scripts and open editor tabs
+still resolve.
 
 ## 🏗️ Architecture Overview
 

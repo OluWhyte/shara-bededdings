@@ -1,11 +1,17 @@
 # Shara Beddings and Interiors
 
-## � Project Initialization Complete
+## 📁 Project Initialization Complete
 
-Project folder: `/Users/mac/Documents/Shara Beddings` (the path contains a space, so
-quote it in shell commands). This is the only copy — `~/.cline/data/workspaces/chat/
-shara-bededdings` is a symlink to it, kept so older scripts and open editor tabs
-still resolve.
+The repository lives at `/Users/mac/Documents/Shara Beddings`. The path contains a
+space, so quote it in shell commands:
+
+```bash
+cd "/Users/mac/Documents/Shara Beddings"
+```
+
+This is the only copy. `~/.cline/data/workspaces/chat/shara-bededdings` is a
+symlink to it, kept so older scripts and open editor tabs still resolve; nothing
+should be checked out or edited through that alias.
 
 ## 🏗️ Architecture Overview
 

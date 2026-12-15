@@ -2,11 +2,13 @@
   "name": "shara-bededdings",
   "version": "1.0.0",
   "description": "E-commerce platform for selling beddings and interior products.",
-  "main": "index.js",
+  "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "node scripts/dev.js",
+    "dev:api": "node server.js",
+    "dev:web": "npm --prefix frontend run dev",
+    "test": "node --test test/"
   },
   "keywords": [],
   "author": "",

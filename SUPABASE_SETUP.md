@@ -35,23 +35,40 @@ There is deliberately **no `service_role` key anywhere**. See
 2. Same file, "Idempotent upgrades" section:
    - `products.image_url` column (the admin API writes to it — it was missing).
    - `set_updated_at()` trigger on `profiles`, `products`, `cart_items`, `orders`.
-   - 7 indexes backing the API's filters.
+   - 7 indexes backing the API's filters, plus `idx_order_items_order`.
    - The `product-images` storage bucket (public).
 3. `supabase/seed.sql` — 7 categories, 12 size-guide rows, 5 material care rows.
 4. `supabase/policies.sql` — **RLS on all 10 tables + `storage.objects`**, plus
    the `public.is_admin()` helper and a `reviews.reviewer_name` column so public
    review reads never touch `profiles`.
+5. Added 2026-12-15 (both applied to the live project):
+   - `order_items.product_id` made nullable (`ON DELETE SET NULL` requires it, so
+     deleting an ordered product no longer fails).
+   - Partial unique index `idx_cart_items_user_product` on
+     `cart_items (user_id, product_id)`.
+   - `order_shipping()`, `order_totals()` and atomic `create_order()`
+     (`security definer`) — the only write path into orders; direct `INSERT` on
+     `orders`/`order_items` is revoked from `anon` and `authenticated`.
+   - `reviews_enforce_server_fields` trigger: overwrites `reviewer_name` from the
+     reviewer's profile and derives `verified_purchase` from delivered orders.
+   - Function grants: `create_order`, `order_totals`, `order_shipping` executable
+     by `authenticated` only (not `anon`).
 
 ## Security model
 
 The API never holds a privileged database credential. Every request builds a
 Supabase client carrying **the caller's own JWT**, so PostgREST runs it as that
-user and RLS decides every row. There is no code path that bypasses RLS.
+user and RLS decides every row. The one deliberate exception is
+`public.create_order()` (`security definer`): it is the single write path into
+`orders` and `order_items` now that direct `INSERT` on both tables is revoked.
+It takes the customer from `auth.uid()` (never from an argument), ignores any
+client-supplied totals/status/payment_status, and only `authenticated` may
+execute it.
 
 | Identity | How it is established | What RLS allows |
 |---|---|---|
 | `anon` | publishable key only, no token | read `categories`, active `products`, their `product_images`, `size_guide`, `material_info`, `reviews`. **No writes. No carts, orders or profiles.** |
-| `authenticated` (user) | `Authorization: Bearer <user JWT>` | the above, plus own `profiles` row, own `cart_items`, own `orders` + `order_items`, insert own `reviews`. Cannot touch the catalogue or another user's rows. |
+| `authenticated` (user) | `Authorization: Bearer <user JWT>` | the above, plus own `profiles` row, own `cart_items`, read own `orders` + `order_items`, insert own `reviews`, and execute `create_order()` to place an order. Cannot touch the catalogue or another user's rows. |
 | `admin` | same JWT whose `app_metadata.role = "admin"` | full write on the catalogue, all orders, all profiles, storage uploads |
 
 `public.is_admin()` reads the **signed JWT claim**, not a table:
@@ -177,13 +194,27 @@ uploaded objects afterwards. The only accounts now are the three
 holds just the four `DEV-` placeholder products from
 `supabase/seed-dev-products.sql`.
 
+## Resolved on 2026-12-15
+
+- `POST /api/orders` is now atomic: `public.create_order()` prices every line
+  from `products`, locks each product row (`FOR UPDATE`), validates and
+  decrements `stock_quantity`, writes the order and its items and clears the
+  cart in one transaction. Direct inserts into `orders`/`order_items` are
+  revoked, so a signed-in user can no longer forge status/payment/totals via
+  PostgREST.
+- Stock is decremented when an order is placed.
+- `product_images` is populated: the hero `image` is mirrored as the primary
+  row and `images` files are appended as gallery rows; photos can be removed via
+  the admin API/UI.
+- Reviews can no longer self-assign `verified_purchase` (trigger derives it
+  from delivered orders).
+
 ## Open items (not yet done)
 
 - **Guest checkout is not supported.** `cart_items` and `orders` require a
-  signed-in user, so checkout needs Supabase Auth on the frontend first.
-- **`POST /api/orders` is not atomic.** PostgREST has no multi-statement
-  transaction here: if the `order_items` insert fails the `orders` row remains.
-  Move order creation into a Postgres function (`security invoker`) to fix.
-- **Stock is not decremented** when an order is placed.
-- `product_images` gallery is never populated by the API; only
-  `products.image_url` is written.
+  signed-in user.
+- **No payment provider is integrated.** Orders start with
+  `payment_status = 'pending'`; the admin updates it from `/admin/dashboard`.
+- **No email notifications** (confirmation/shipped) — needs custom SMTP.
+- **Email confirmation is off** for this dev project (`supabase/config.toml`);
+  set `enable_confirmations = true` and push again before real customers sign up.

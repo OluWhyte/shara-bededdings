@@ -1,87 +1,48 @@
-# Shara Beddings and Interiors - GitHub Summary
+# Shara Beddings and Interiors - Repository Summary
 
 ## Repository
-**URL:** https://github.com/OluWhyte/shara-bededdings  
-**Owner:** OluWhyte  
-**Branch:** main  
 
-## ✅ What Was Accomplished
+- **URL:** https://github.com/OluWhyte/shara-bededdings  
+- **Branch:** main  
+- **Stack:** Express API (Vercel serverless via `api/index.js`) · Supabase Postgres + Auth + Storage · Next.js 16 Pages Router frontend (TypeScript, Tailwind v4)
 
-1. **GitHub Connection** - Account connected successfully
-2. **Repository Created** - `shara-bededdings` under OluWhyte
-3. **Project Pushed** - Essential files only (21 objects)
-4. **Large Files Removed** - node_modules, supabase/cli binary
-5. **.gitignore Added** - Proper exclusions for future commits
-
-## 📁 Project Files in Repository
-
-| File | Description |
-|------|-------------|
-| `README.md` | Full project documentation |
-| `supabase/schema.sql` | 10 database tables for beddings e-commerce |
-| `server.js` | Custom Express API with 13 endpoints |
-| `frontend/` | Next.js frontend setup |
-| `vercel.json` | Vercel deployment configuration |
-| `.env.example` | Environment variables template |
-| `.gitignore` | node_modules, *.env*, large files |
-
-## 🏗️ Architecture
+## Architecture
 
 ```
-Custom Backend API (Node.js + Express)
-    ↓ Supabase PostgreSQL Database
-    ↓
-Vercel Frontend Deployment
+Next.js storefront (frontend/)  ──Bearer JWT──▶  Express API (server.js)
+                                                     │  caller-scoped Supabase client
+                                                     ▼
+                                       Supabase Postgres (RLS) + Auth + Storage
 ```
 
-## 🛑 Key Point
+The API holds no service-role key: every request runs as the caller's JWT and RLS
+decides every row. The single write path into `orders`/`order_items` is the
+`security definer` SQL function `public.create_order()`, which prices lines from
+`products`, locks and decrements stock and clears the cart in one transaction.
 
-**NO design copying from bedthreads.com** - This is a custom build from scratch with:
-- Custom backend logic
-- Custom database schema designed for beddings
-- Custom API endpoints for e-commerce functionality
-- Inspiration-only approach for UI patterns (legal)
+## Current state (2026-12-15)
 
-## 🚀 Next Steps
+- Database schema, seed data and RLS policies applied to project
+  `dlnnvvnotebhcnhsnqxh`; `create_order`, `order_totals`, review trigger, cart
+  unique index and the nullable `order_items.product_id` are live.
+- 25 API endpoints: public catalogue + search, signed-in profile/cart/totals/
+  orders/reviews, admin products (with `image` + `images` gallery uploads) and
+  orders.
+- Storefront pages: `/`, `/product/[slug]`, `/cart`, `/checkout`, `/orders`,
+  `/admin`, `/login`, `/size-guide`, `/care`.
+- `npm test` covers API helpers (UUID, search sanitising, product payload
+  parsing, storage path parsing) and SQL invariants; `npm run typecheck` and
+  `npm run build` in `frontend/` pass.
+- Dev placeholders: four `DEV-` products from `supabase/seed-dev-products.sql`
+  and `dev.*@shara-beddings.dev` throwaway accounts.
 
-1. **Visit the repo:** https://github.com/OluWhyte/shara-bededdings
-2. **Set up Supabase** - Create project, run `supabase/schema.sql`, `supabase/seed.sql`, then **`supabase/policies.sql`** (RLS)
-3. **Configure environment variables** - `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` (never a service-role key)
-4. **Deploy to Vercel** - Import project, add env vars
-5. **Build frontend pages** - Product listing, detail, cart, checkout
-6. **Integrate payment** - Stripe or preferred provider
-7. **Add product inventory** and launch!
+## Next steps
 
-> 🔐 Admin endpoints require a Supabase JWT with `app_metadata.role = "admin"`.
-> See `SUPABASE_SETUP.md` → "Creating an admin".
+1. Payment provider (Stripe Checkout + webhook) — orders currently start `pending`.
+2. Replace `DEV-` products with real stock and photos via `/admin`.
+3. Deploy API (repo root) and storefront (`frontend/`) to Vercel.
+4. Email notifications and SSR/ISR for SEO.
+5. Remove the `dev.*` test accounts and re-enable email confirmation.
 
-## 📦 API Endpoints (13 total)
-
-| Endpoint | Function |
-|----------|----------|
-| `GET /api/health` | Health check |
-| `GET /api/categories` | List product categories |
-| `GET /api/products` | Product list with filters |
-| `GET /api/products/:slug` | Product detail with images |
-| `GET /api/cart` | View shopping cart |
-| `POST /api/cart` | Add item to cart |
-| `DELETE /api/cart/:item_id` | Remove item from cart |
-| `POST /api/orders` | Create new order |
-| `GET /api/orders/:userId` | User order history |
-| `GET /api/products/:productId/reviews` | Product reviews |
-| `POST /api/reviews` | Submit a review |
-| `GET /api/size-guide` | Size specifications |
-| `GET /api/material-info` | Care instructions by material |
-
-## 🎯 Features Ready
-
-- ✅ Product catalog with size/color/material filtering
-- ✅ Shopping cart with persistent storage
-- ✅ Order management with payment tracking
-- ✅ Size guide calculator by category
-- ✅ Material care instructions database
-- ✅ Product review system
-- ✅ Category-based product organization
-- ✅ Full API for frontend consumption
-- ✅ Vercel-ready deployment configuration
-- ✅ Supabase database schema complete
+See [README.md](./README.md), [AdminPanel.md](./AdminPanel.md) and
+[SUPABASE_SETUP.md](./SUPABASE_SETUP.md) for details.

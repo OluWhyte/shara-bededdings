@@ -6,7 +6,7 @@ const multer = require('multer');
 const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 3001;
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 // Publishable key only. It identifies the project and grants nothing beyond
@@ -48,6 +48,61 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 4 * 1024 * 1024 }
 });
+
+// ---------------------------------------------------------------------------
+// Shared request helpers
+// ---------------------------------------------------------------------------
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value) {
+  return typeof value === 'string' && UUID_RE.test(value);
+}
+
+// Builds a safe PostgREST `ilike` value from free text. The term is
+// interpolated between two filters inside an `or=(...)` expression, where a raw
+// comma, parenthesis, quote or percent sign would either break the filter
+// (HTTP 500) or change its meaning. Those characters are stripped and the
+// result is double-quoted, which PostgREST accepts for values containing
+// operator punctuation.
+function ilikeValue(term) {
+  if (term === undefined || term === null) return null;
+  const cleaned = String(term)
+    .slice(0, 100)
+    .replace(/[%_\\",():*]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  return `"%${cleaned}%"`;
+}
+
+// Sends a safe error response. The real error is logged server-side; the client
+// gets a stable message instead of raw Postgres/PostgREST text (which can leak
+// table names, constraint names and SQL fragments). Error code 'P0001' is what
+// the SQL functions raise on purpose, so its message is user-facing and passed
+// through as-is.
+function fail(res, error, fallback = 'Something went wrong. Please try again.') {
+  const code = error && error.code;
+  console.error(
+    'API error:',
+    (error && error.message) || error,
+    code ? `(code ${code})` : ''
+  );
+  if (res.headersSent) return;
+  if (code === 'P0001') {
+    return res.status(409).json({ error: error.message });
+  }
+  if (code === '23505') {
+    return res.status(409).json({ error: 'That value is already in use.' });
+  }
+  if (code === '23503') {
+    return res.status(400).json({ error: 'A referenced record does not exist.' });
+  }
+  if (code === '22P02') {
+    return res.status(400).json({ error: 'Invalid input format.' });
+  }
+  return res.status(500).json({ error: fallback });
+}
 
 app.use(cors());
 app.use(bodyParser.json());
@@ -133,7 +188,7 @@ app.get('/', (req, res) => {
   res.json({
     service: 'Shara Beddings API',
     status: 'ok',
-    storefront: process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3002',
+    storefront: process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000',
     endpoints: {
       public: [
         'GET /api/health',
@@ -148,6 +203,7 @@ app.get('/', (req, res) => {
         'GET /api/me',
         'PUT /api/me',
         'GET /api/cart',
+        'GET /api/cart/totals',
         'POST /api/cart',
         'PATCH /api/cart/:item_id',
         'DELETE /api/cart/:item_id',
@@ -162,7 +218,8 @@ app.get('/', (req, res) => {
         'PUT /api/admin/products/:id',
         'DELETE /api/admin/products/:id',
         'GET /api/admin/orders',
-        'PUT /api/admin/orders/:id/status'
+        'PUT /api/admin/orders/:id/status',
+        'DELETE /api/admin/products/:id/images/:imageId'
       ]
     },
     auth: 'Send "Authorization: Bearer <supabase access token>" for signedIn and admin routes.',
@@ -190,9 +247,58 @@ app.get('/api/categories', optionalAuth, async (req, res) => {
     if (error) throw error;
     res.json(data || []);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
+
+// Collapses review rows into one average + count per product. Review scores are
+// integers, but the displayed summary is the mean rounded to one decimal.
+function summarizeRatings(rows) {
+  const stats = new Map();
+  for (const row of rows || []) {
+    if (!row || !row.product_id) continue;
+    const rating = Number(row.rating);
+    if (!Number.isFinite(rating)) continue;
+    const current = stats.get(row.product_id) || { total: 0, count: 0 };
+    current.total += rating;
+    current.count += 1;
+    stats.set(row.product_id, current);
+  }
+
+  const summary = {};
+  for (const [productId, { total, count }] of stats) {
+    summary[productId] = {
+      average_rating: Math.round((total / count) * 10) / 10,
+      review_count: count
+    };
+  }
+  return summary;
+}
+
+// Adds catalogue ratings without changing the stored product rows. One query
+// covers every product on the page, so the storefront never makes an N+1 burst
+// of review requests.
+async function attachProductRatings(db, products) {
+  const list = Array.isArray(products) ? products : [];
+  const ids = list.map((product) => product && product.id).filter(Boolean);
+  if (ids.length === 0) return list;
+
+  const { data, error } = await db
+    .from('reviews')
+    .select('product_id, rating')
+    .in('product_id', ids);
+  if (error) throw error;
+
+  const ratings = summarizeRatings(data);
+  return list.map((product) => {
+    const rating = ratings[product.id];
+    return {
+      ...product,
+      average_rating: rating ? rating.average_rating : null,
+      review_count: rating ? rating.review_count : 0
+    };
+  });
+}
 
 // Products list
 app.get('/api/products', optionalAuth, async (req, res) => {
@@ -217,9 +323,10 @@ app.get('/api/products', optionalAuth, async (req, res) => {
     }
 
     if (req.query.search) {
-      query = query.or(
-        `name.ilike.%${req.query.search}%,description.ilike.%${req.query.search}%`
-      );
+      const pattern = ilikeValue(req.query.search);
+      if (pattern) {
+        query = query.or(`name.ilike.${pattern},description.ilike.${pattern}`);
+      }
     }
     if (req.query.featured === 'true') query = query.eq('is_featured', true);
 
@@ -230,9 +337,9 @@ app.get('/api/products', optionalAuth, async (req, res) => {
 
     const { data, error } = await query.order('created_at', { ascending: false });
     if (error) throw error;
-    res.json(data || []);
+    res.json(await attachProductRatings(req.db, data || []));
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
@@ -246,9 +353,10 @@ app.get('/api/products/:slug', optionalAuth, async (req, res) => {
       .maybeSingle();
     if (error) throw error;
     if (!data) return res.status(404).json({ error: 'Product not found' });
-    res.json(data);
+    const [product] = await attachProductRatings(req.db, [data]);
+    res.json(product);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
@@ -263,7 +371,7 @@ app.get('/api/size-guide', optionalAuth, async (req, res) => {
     if (error) throw error;
     res.json(data || []);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
@@ -278,7 +386,7 @@ app.get('/api/material-info', optionalAuth, async (req, res) => {
     if (error) throw error;
     res.json(data || []);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
@@ -304,7 +412,7 @@ app.get('/api/me', requireAuth, async (req, res) => {
       profile: data || null
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
@@ -327,7 +435,7 @@ app.put('/api/me', requireAuth, async (req, res) => {
     if (error) throw error;
     res.json(data);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
@@ -368,18 +476,47 @@ app.get('/api/cart', requireAuth, async (req, res) => {
     if (error) throw error;
     res.json(data || []);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
+  }
+});
+
+// Quote for the cart: the subtotal of the caller's rows plus the database's own
+// shipping/tax rules, so the checkout page shows exactly what create_order will
+// charge and no total is ever computed in the browser.
+app.get('/api/cart/totals', requireAuth, async (req, res) => {
+  try {
+    const { data: rows, error } = await req.db
+      .from('cart_items')
+      .select('quantity, products (price)')
+      .eq('user_id', req.caller.user.id);
+    if (error) throw error;
+
+    const subtotal = (rows || []).reduce((sum, row) => {
+      const price = Number(row.products && row.products.price);
+      return Number.isFinite(price) ? sum + price * row.quantity : sum;
+    }, 0);
+
+    const { data: totals, error: totalsError } = await req.db.rpc('order_totals', {
+      p_subtotal: subtotal
+    });
+    if (totalsError) throw totalsError;
+    res.json(totals);
+  } catch (error) {
+    fail(res, error);
   }
 });
 
 app.post('/api/cart', requireAuth, async (req, res) => {
   try {
-    const { product_id, quantity, selected_options } = req.body;
-    if (!product_id) {
-      return res.status(400).json({ error: 'product_id is required' });
+    const { product_id, quantity, selected_options } = req.body || {};
+    if (!isUuid(product_id)) {
+      return res.status(400).json({ error: 'product_id must be a product UUID' });
     }
     const userId = req.caller.user.id;
-    const amount = parseInt(quantity, 10) > 0 ? parseInt(quantity, 10) : 1;
+    const parsed = parseInt(quantity, 10);
+    const amount = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+    const options =
+      selected_options && typeof selected_options === 'object' ? selected_options : null;
 
     // Match on product AND user: two customers buying the same product must
     // never share a cart row.
@@ -413,20 +550,51 @@ app.post('/api/cart', requireAuth, async (req, res) => {
       .insert({
         product_id,
         quantity: amount,
-        selected_options: selected_options || null,
+        selected_options: options,
         user_id: userId
       })
       .select()
       .maybeSingle();
+
+    // Two simultaneous adds for the same product: the unique index on
+    // (user_id, product_id) lets one insert win and rejects the other with
+    // 23505. Merge into the row that won instead of surfacing an error.
+    if (error && error.code === '23505') {
+      const { data: winner, error: winnerError } = await req.db
+        .from('cart_items')
+        .select('id, quantity')
+        .eq('product_id', product_id)
+        .eq('user_id', userId)
+        .maybeSingle();
+      if (winnerError) throw winnerError;
+      if (winner) {
+        const merged = winner.quantity + amount;
+        const raceProblem = await cartStockProblem(req.db, product_id, merged);
+        if (raceProblem) {
+          return res.status(raceProblem.status).json({ error: raceProblem.error });
+        }
+        const { data: mergedRow, error: mergeError } = await req.db
+          .from('cart_items')
+          .update({ quantity: merged })
+          .eq('id', winner.id)
+          .select()
+          .maybeSingle();
+        if (mergeError) throw mergeError;
+        return res.json(mergedRow);
+      }
+    }
     if (error) throw error;
     res.status(201).json(data);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
 app.patch('/api/cart/:item_id', requireAuth, async (req, res) => {
   try {
+    if (!isUuid(req.params.item_id)) {
+      return res.status(404).json({ error: 'Cart item not found' });
+    }
     const quantity = parseInt(req.body.quantity, 10);
     if (!Number.isFinite(quantity) || quantity < 1) {
       return res.status(400).json({ error: 'quantity must be a positive integer' });
@@ -457,12 +625,15 @@ app.patch('/api/cart/:item_id', requireAuth, async (req, res) => {
     if (!data) return res.status(404).json({ error: 'Cart item not found' });
     res.json(data);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
 app.delete('/api/cart/:item_id', requireAuth, async (req, res) => {
   try {
+    if (!isUuid(req.params.item_id)) {
+      return res.status(404).json({ error: 'Cart item not found' });
+    }
     const { error } = await req.db
       .from('cart_items')
       .delete()
@@ -471,101 +642,76 @@ app.delete('/api/cart/:item_id', requireAuth, async (req, res) => {
     if (error) throw error;
     res.json({ success: true });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 // Orders
-// Totals are recomputed from the products table, never trusted from the body,
-// so a client cannot post its own price.
+// Order creation happens inside public.create_order() (supabase/schema.sql):
+// one transaction that prices every line from the products table, locks and
+// checks stock, decrements it, writes the order and its items and clears the
+// cart. Tax and shipping come from the database's own rules, never from the
+// request body, and direct INSERT on orders/order_items is revoked.
 app.post('/api/orders', requireAuth, async (req, res) => {
   try {
-    const { items, tax, shipping, email, phone, shipping_address, billing_address, payment_method, notes } =
-      req.body;
+    const { items, shipping_address, billing_address, email, phone, payment_method, notes } =
+      req.body || {};
 
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'items must be a non-empty array' });
     }
-    if (!shipping_address || typeof shipping_address !== 'object') {
+    if (
+      !shipping_address ||
+      typeof shipping_address !== 'object' ||
+      Array.isArray(shipping_address)
+    ) {
       return res.status(400).json({ error: 'shipping_address is required' });
     }
 
-    const userId = req.caller.user.id;
-    const productIds = [...new Set(items.map((item) => item.product_id).filter(Boolean))];
-    if (productIds.length === 0) {
-      return res.status(400).json({ error: 'Every item needs a product_id' });
-    }
-
-    const { data: products, error: productsError } = await req.db
-      .from('products')
-      .select('id, name, price, stock_quantity')
-      .in('id', productIds);
-    if (productsError) throw productsError;
-
-    const byId = new Map((products || []).map((product) => [product.id, product]));
-
-    const lineItems = [];
-    let subtotal = 0;
+    const cleanItems = [];
     for (const item of items) {
-      const product = byId.get(item.product_id);
-      if (!product) {
-        return res.status(400).json({ error: `Product ${item.product_id} is unavailable` });
+      if (!item || !isUuid(item.product_id)) {
+        return res.status(400).json({ error: 'Every item needs a valid product_id' });
       }
       const quantity = parseInt(item.quantity, 10);
       if (!Number.isFinite(quantity) || quantity < 1) {
         return res.status(400).json({ error: 'Item quantities must be positive integers' });
       }
-      const unitPrice = Number(product.price);
-      subtotal += unitPrice * quantity;
-      lineItems.push({
-        product_id: product.id,
+      cleanItems.push({
+        product_id: item.product_id,
         quantity,
-        price: unitPrice,
-        selected_options: item.selected_options || null
+        selected_options:
+          item.selected_options && typeof item.selected_options === 'object'
+            ? item.selected_options
+            : null
       });
     }
 
-    const taxAmount = Number(tax) || 0;
-    const shippingAmount = Number(shipping) || 0;
-    const total = subtotal + taxAmount + shippingAmount;
+    const text = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
 
-    const { data: order, error: orderError } = await req.db
-      .from('orders')
-      .insert({
-        user_id: userId,
-        email: email || req.caller.user.email,
-        phone: phone || null,
-        status: 'pending',
-        payment_status: 'pending',
-        subtotal,
-        tax: taxAmount,
-        shipping: shippingAmount,
-        total,
-        shipping_address: shipping_address || null,
-        billing_address: billing_address || shipping_address || null,
-        payment_method: payment_method || null,
-        notes: notes || null
-      })
-      .select()
-      .maybeSingle();
-    if (orderError) throw orderError;
+    const { data, error } = await req.db.rpc('create_order', {
+      p_items: cleanItems,
+      p_shipping_address: shipping_address,
+      p_billing_address:
+        billing_address && typeof billing_address === 'object' ? billing_address : null,
+      p_email: text(email),
+      p_phone: text(phone),
+      p_payment_method: text(payment_method),
+      p_notes: text(notes)
+    });
+    if (error) throw error;
 
-    const { error: itemsError } = await req.db
-      .from('order_items')
-      .insert(lineItems.map((item) => ({ ...item, order_id: order.id })));
-    if (itemsError) throw itemsError;
-
-    // Cart is cleared only after the order and its items exist.
-    await req.db.from('cart_items').delete().eq('user_id', userId);
-
-    res.status(201).json({ success: true, order });
+    res.status(201).json({ success: true, order: data });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error, 'The order could not be placed.');
   }
 });
 
 // Orders for the caller. Admin may read any user's orders.
 app.get('/api/orders/:userId', requireAuth, async (req, res) => {
   try {
+    if (!isUuid(req.params.userId)) {
+      return res.status(400).json({ error: 'userId must be a UUID' });
+    }
     const role = (req.caller.user.app_metadata || {}).role;
     if (req.params.userId !== req.caller.user.id && role !== 'admin') {
       return res.status(403).json({ error: 'You can only read your own orders' });
@@ -578,7 +724,7 @@ app.get('/api/orders/:userId', requireAuth, async (req, res) => {
     if (error) throw error;
     res.json(data || []);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
@@ -593,29 +739,39 @@ app.get('/api/orders', requireAuth, async (req, res) => {
     if (error) throw error;
     res.json(data || []);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
 // Create a review as the caller
 app.post('/api/reviews', requireAuth, async (req, res) => {
   try {
-    const { product_id, rating, title, review_text } = req.body;
+    const { product_id, rating, title, review_text } = req.body || {};
     const parsedRating = parseInt(rating, 10);
-    if (!product_id) {
-      return res.status(400).json({ error: 'product_id is required' });
+    if (!isUuid(product_id)) {
+      return res.status(400).json({ error: 'product_id must be a product UUID' });
     }
     if (!Number.isFinite(parsedRating) || parsedRating < 1 || parsedRating > 5) {
       return res.status(400).json({ error: 'rating must be between 1 and 5' });
     }
+    // review_text is NOT NULL in the database; validate here so a missing body
+    // is a 400 with a clear message instead of a 500 from Postgres.
+    const bodyText = typeof review_text === 'string' ? review_text.trim() : '';
+    if (!bodyText) {
+      return res.status(400).json({ error: 'review_text is required' });
+    }
+    if (bodyText.length > 2000) {
+      return res.status(400).json({ error: 'review_text must be 2000 characters or fewer' });
+    }
+    const cleanTitle =
+      typeof title === 'string' && title.trim() ? title.trim().slice(0, 150) : null;
 
-    // Name comes from the verified token, not the request body.
+    // reviewer_name and verified_purchase are derived server-side: the name from
+    // the caller's token and the badge by the trg_reviews_server_fields trigger
+    // from their delivered orders. Neither is trusted from the request body.
+    // Never derive the public display name from the user's email address.
     const metadata = req.caller.user.user_metadata || {};
-    const reviewerName =
-      metadata.full_name ||
-      metadata.name ||
-      (req.caller.user.email || '').split('@')[0] ||
-      'Customer';
+    const reviewerName = metadata.full_name || metadata.name || 'Customer';
 
     const { data, error } = await req.db
       .from('reviews')
@@ -623,9 +779,9 @@ app.post('/api/reviews', requireAuth, async (req, res) => {
         product_id,
         user_id: req.caller.user.id,
         rating: parsedRating,
-        title: title || null,
-        review_text: review_text || null,
-        reviewer_name: reviewerName,
+        title: cleanTitle,
+        review_text: bodyText,
+        reviewer_name: String(reviewerName).slice(0, 120),
         verified_purchase: false
       })
       .select()
@@ -633,13 +789,16 @@ app.post('/api/reviews', requireAuth, async (req, res) => {
     if (error) throw error;
     res.status(201).json(data);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
 
 app.get('/api/products/:productId/reviews', optionalAuth, async (req, res) => {
   try {
+    if (!isUuid(req.params.productId)) {
+      return res.status(400).json({ error: 'productId must be a UUID' });
+    }
     const { data, error } = await req.db
       .from('reviews')
       .select('id, product_id, rating, title, review_text, verified_purchase, reviewer_name, created_at')
@@ -648,7 +807,7 @@ app.get('/api/products/:productId/reviews', optionalAuth, async (req, res) => {
     if (error) throw error;
     res.json(data || []);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
@@ -695,6 +854,9 @@ function parseProductPayload(body) {
       if (!Number.isFinite(numeric)) {
         return { error: `${field} must be a number` };
       }
+      if (numeric < 0) {
+        return { error: `${field} cannot be negative` };
+      }
       payload[field] = INTEGER_FIELDS.includes(field) ? Math.trunc(numeric) : numeric;
       continue;
     }
@@ -726,27 +888,96 @@ async function uploadProductImage(db, file, slug) {
   return urlData.publicUrl;
 }
 
+const MAX_GALLERY_IMAGES = 6;
+
+// One optional hero `image` plus up to six `images` gallery files per request.
+const PRODUCT_UPLOAD = upload.fields([
+  { name: 'image', maxCount: 1 },
+  { name: 'images', maxCount: MAX_GALLERY_IMAGES }
+]);
+
+function uploadedFiles(req) {
+  const files = req.files || {};
+  return {
+    primary: (files.image && files.image[0]) || null,
+    gallery: files.images || []
+  };
+}
+
+// Appends gallery rows to product_images. sort_order continues from the highest
+// existing value so ordering stays stable as photos are added.
+async function addProductImages(db, productId, urls) {
+  if (!urls.length) return;
+  const { data: existing, error } = await db
+    .from('product_images')
+    .select('sort_order')
+    .eq('product_id', productId);
+  if (error) throw error;
+  const next =
+    (existing || []).reduce((max, row) => Math.max(max, row.sort_order ?? 0), -1) + 1;
+  const rows = urls.map((url, index) => ({
+    product_id: productId,
+    url,
+    sort_order: next + index,
+    is_primary: false
+  }));
+  const { error: insertError } = await db.from('product_images').insert(rows);
+  if (insertError) throw insertError;
+}
+
+// Mirrors the hero image into product_images so the gallery table always
+// contains the primary photo too.
+async function setPrimaryImage(db, productId, url) {
+  const { error: clearError } = await db
+    .from('product_images')
+    .delete()
+    .eq('product_id', productId)
+    .eq('is_primary', true);
+  if (clearError) throw clearError;
+  const { error } = await db
+    .from('product_images')
+    .insert({ product_id: productId, url, is_primary: true, sort_order: 0 });
+  if (error) throw error;
+}
+
+// Storage object path for a public URL from the product-images bucket, or null.
+function storagePathFromPublicUrl(url) {
+  const marker = '/storage/v1/object/public/product-images/';
+  if (typeof url !== 'string') return null;
+  const at = url.indexOf(marker);
+  if (at === -1) return null;
+  const raw = url.slice(at + marker.length).split('?')[0];
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 // All products, including inactive ones. Only admin RLS returns those.
 app.get('/api/admin/products', requireAdmin, async (req, res) => {
   try {
-    let query = req.db.from('products').select('*, categories (name, slug)');
+    let query = req.db.from('products').select('*, categories (name, slug), product_images (*)');
     if (req.query.search) {
-      query = query.or(
-        `name.ilike.%${req.query.search}%,sku.ilike.%${req.query.search}%`
-      );
+      const pattern = ilikeValue(req.query.search);
+      if (pattern) {
+        query = query.or(`name.ilike.${pattern},sku.ilike.${pattern}`);
+      }
     }
     const { data, error } = await query.order('created_at', { ascending: false });
     if (error) throw error;
     res.json(data || []);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
-// Create a product, optionally with an image
-app.post('/api/admin/products', requireAdmin, upload.single('image'), async (req, res) => {
+// Create a product, optionally with an image (`image`) and gallery photos
+// (`images`, up to six files). Both are stored in Supabase Storage and recorded
+// in product_images; `image` also becomes products.image_url.
+app.post('/api/admin/products', requireAdmin, PRODUCT_UPLOAD, async (req, res) => {
   try {
-    const { payload, error: parseError } = parseProductPayload(req.body);
+    const { payload, error: parseError } = parseProductPayload(req.body || {});
     if (parseError) return res.status(400).json({ error: parseError });
 
     for (const field of REQUIRED_ON_CREATE) {
@@ -755,59 +986,117 @@ app.post('/api/admin/products', requireAdmin, upload.single('image'), async (req
       }
     }
 
-    if (req.file) {
-      payload.image_url = await uploadProductImage(req.db, req.file, payload.slug);
-    }
+    const { primary, gallery } = uploadedFiles(req);
 
-    const { data, error } = await req.db
+    // Insert first so a duplicate slug/sku fails before any file is uploaded.
+    const { data: created, error } = await req.db
       .from('products')
       .insert(payload)
       .select()
       .maybeSingle();
     if (error) throw error;
 
-    res.status(201).json(data);
+    if (primary) {
+      const url = await uploadProductImage(req.db, primary, payload.slug);
+      const { error: imageError } = await req.db
+        .from('products')
+        .update({ image_url: url })
+        .eq('id', created.id);
+      if (imageError) throw imageError;
+      await setPrimaryImage(req.db, created.id, url);
+    }
+
+    const galleryUrls = [];
+    for (const file of gallery) {
+      galleryUrls.push(await uploadProductImage(req.db, file, payload.slug));
+    }
+    if (galleryUrls.length) await addProductImages(req.db, created.id, galleryUrls);
+
+    const { data: full } = await req.db
+      .from('products')
+      .select('*, categories (name, slug), product_images (*)')
+      .eq('id', created.id)
+      .maybeSingle();
+    res.status(201).json(full || created);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
-// Update a product. Partial update: only supplied keys change.
-app.put('/api/admin/products/:id', requireAdmin, upload.single('image'), async (req, res) => {
+// Update a product. Partial update: only supplied keys change. An `image` file
+// replaces the hero photo; `images` files are appended to the gallery.
+app.put('/api/admin/products/:id', requireAdmin, PRODUCT_UPLOAD, async (req, res) => {
   try {
-    const { payload, error: parseError } = parseProductPayload(req.body);
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ error: 'Product id must be a UUID' });
+    }
+    const { payload, error: parseError } = parseProductPayload(req.body || {});
     if (parseError) return res.status(400).json({ error: parseError });
 
-    if (req.file) {
-      payload.image_url = await uploadProductImage(
-        req.db,
-        req.file,
-        payload.slug || req.params.id
-      );
+    const { data: existing, error: existingError } = await req.db
+      .from('products')
+      .select('id, slug')
+      .eq('id', req.params.id)
+      .maybeSingle();
+    if (existingError) throw existingError;
+    if (!existing) return res.status(404).json({ error: 'Product not found' });
+
+    const { primary, gallery } = uploadedFiles(req);
+    const uploadSlug = payload.slug || existing.slug || existing.id;
+
+    // Upload after the existence check so a bad id cannot leave files behind.
+    let primaryUrl = null;
+    if (primary) {
+      primaryUrl = await uploadProductImage(req.db, primary, uploadSlug);
+      payload.image_url = primaryUrl;
+    }
+    const galleryUrls = [];
+    for (const file of gallery) {
+      galleryUrls.push(await uploadProductImage(req.db, file, uploadSlug));
     }
 
-    if (Object.keys(payload).length === 0) {
+    if (Object.keys(payload).length === 0 && galleryUrls.length === 0) {
       return res.status(400).json({ error: 'No supported fields supplied' });
     }
 
-    const { data, error } = await req.db
-      .from('products')
-      .update(payload)
-      .eq('id', req.params.id)
-      .select()
-      .maybeSingle();
-    if (error) throw error;
-    if (!data) return res.status(404).json({ error: 'Product not found' });
+    if (Object.keys(payload).length > 0) {
+      const { error: updateError } = await req.db
+        .from('products')
+        .update(payload)
+        .eq('id', existing.id);
+      if (updateError) throw updateError;
+    }
 
-    res.json(data);
+    if (primaryUrl) await setPrimaryImage(req.db, existing.id, primaryUrl);
+    if (galleryUrls.length) await addProductImages(req.db, existing.id, galleryUrls);
+
+    const { data: full, error: fullError } = await req.db
+      .from('products')
+      .select('*, categories (name, slug), product_images (*)')
+      .eq('id', existing.id)
+      .maybeSingle();
+    if (fullError) throw fullError;
+    res.json(full);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
-// Delete a product
+// Delete a product. product_images, cart_items and reviews cascade; order_items
+// keep their row with product_id set to null (see schema.sql), so deleting a
+// product that has been ordered now succeeds.
 app.delete('/api/admin/products/:id', requireAdmin, async (req, res) => {
   try {
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ error: 'Product id must be a UUID' });
+    }
+
+    const { data: images, error: imagesError } = await req.db
+      .from('product_images')
+      .select('url')
+      .eq('product_id', req.params.id);
+    if (imagesError) throw imagesError;
+
     const { data, error } = await req.db
       .from('products')
       .delete()
@@ -816,9 +1105,47 @@ app.delete('/api/admin/products/:id', requireAdmin, async (req, res) => {
       .maybeSingle();
     if (error) throw error;
     if (!data) return res.status(404).json({ error: 'Product not found' });
+
+    // Best effort: remove the files too. The rows are gone either way.
+    const urls = new Set([...(images || []).map((image) => image.url), data.image_url].filter(Boolean));
+    const paths = [...urls].map(storagePathFromPublicUrl).filter(Boolean);
+    if (paths.length) {
+      const { error: removeError } = await req.db.storage.from('product-images').remove(paths);
+      if (removeError) console.error('Storage cleanup failed:', removeError.message);
+    }
+
     res.json({ success: true, id: data.id });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
+  }
+});
+
+// Remove one gallery photo from a product and its Storage object.
+app.delete('/api/admin/products/:id/images/:imageId', requireAdmin, async (req, res) => {
+  try {
+    if (!isUuid(req.params.id) || !isUuid(req.params.imageId)) {
+      return res.status(400).json({ error: 'Product id and image id must be UUIDs' });
+    }
+
+    const { data, error } = await req.db
+      .from('product_images')
+      .delete()
+      .eq('id', req.params.imageId)
+      .eq('product_id', req.params.id)
+      .select()
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'Image not found' });
+
+    const path = storagePathFromPublicUrl(data.url);
+    if (path) {
+      const { error: removeError } = await req.db.storage.from('product-images').remove([path]);
+      if (removeError) console.error('Storage cleanup failed:', removeError.message);
+    }
+
+    res.json({ success: true, id: data.id });
+  } catch (error) {
+    fail(res, error);
   }
 });
 
@@ -839,7 +1166,7 @@ app.get('/api/admin/orders', requireAdmin, async (req, res) => {
     if (error) throw error;
     res.json(data || []);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
@@ -851,7 +1178,10 @@ const PAYMENT_STATUSES = ['pending', 'paid', 'failed', 'refunded'];
 // Move an order through its lifecycle
 app.put('/api/admin/orders/:id/status', requireAdmin, async (req, res) => {
   try {
-    const { status, payment_status, notes } = req.body;
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ error: 'Order id must be a UUID' });
+    }
+    const { status, payment_status, notes } = req.body || {};
     const updates = {};
 
     if (status !== undefined) {
@@ -887,7 +1217,7 @@ app.put('/api/admin/orders/:id/status', requireAdmin, async (req, res) => {
 
     res.json(data);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    fail(res, error);
   }
 });
 
@@ -900,9 +1230,30 @@ app.use('/api', (req, res) => {
   });
 });
 
-// Fallback error handler
+// Fallback error handler. Translates upload and body-parser failures into their
+// real status codes: an oversized photo used to fall through to a generic 500
+// even though the client could fix it.
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
+
+  if (error && error.name === 'MulterError') {
+    if (error.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({ error: 'Images must be 4 MB or smaller.' });
+    }
+    if (error.code === 'LIMIT_FILE_COUNT' || error.code === 'LIMIT_UNEXPECTED_FILE') {
+      return res.status(400).json({
+        error: 'Too many images, or an unexpected file field. Use "image" (1) and "images" (up to 6).'
+      });
+    }
+    return res.status(400).json({ error: 'The upload could not be processed.' });
+  }
+  if (error && error.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request body is too large.' });
+  }
+  if (error && (error.type === 'entity.parse.failed' || error instanceof SyntaxError)) {
+    return res.status(400).json({ error: 'Request body must be valid JSON.' });
+  }
+
   console.error('Unhandled error:', error);
   res.status(500).json({ error: 'Internal server error' });
 });
@@ -914,6 +1265,17 @@ if (require.main === module) {
   });
 }
 
+// The helpers are exported for unit tests (test/helpers.test.js) without
+// changing what Vercel imports: api/index.js re-exports the Express app.
 module.exports = app;
+module.exports.helpers = {
+  isUuid,
+  ilikeValue,
+  parseProductPayload,
+  storagePathFromPublicUrl,
+  summarizeRatings,
+  POSTGREST_ORDER_STATUSES: ORDER_STATUSES,
+  POSTGREST_PAYMENT_STATUSES: PAYMENT_STATUSES
+};
 
 

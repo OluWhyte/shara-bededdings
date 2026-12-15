@@ -1,6 +1,6 @@
 # Shara Beddings and Interiors
 
-## 📁 Project Initialization Complete
+## 📦 Project Overview
 
 The repository lives at `/Users/mac/Documents/Shara Beddings`. The path contains a
 space, so quote it in shell commands:
@@ -34,14 +34,21 @@ Shara Beddings and Interiors
 ├── package.json          # Root dependencies
 ├── server.js             # Custom Express API (JWT-scoped, no service key)
 ├── api/index.js          # Vercel entry point, re-exports the Express app
+├── test/                 # Unit tests (npm test): API helpers + SQL invariants
+├── scripts/              # admin-check.sh, get-token.sh, promote-admin.sh
 ├── supabase/
-│   ├── schema.sql        # Complete database schema
+│   ├── schema.sql        # Tables, triggers, indexes, order RPCs, storage bucket
 │   ├── seed.sql          # Reference data (categories, size guide, materials)
-│   └── policies.sql      # Row Level Security policies for every table
+│   ├── seed-dev-products.sql # Placeholder DEV- products for local work
+│   └── policies.sql      # RLS policies, revokes, function grants
 └── frontend/
     ├── next.config.ts    # Next.js config
     ├── package.json      # Frontend dependencies
-    └── src/pages/index.tsx  # Home page
+    └── src/
+        ├── components/   # Nav, ProductCard
+        ├── lib/          # api.ts, auth.tsx, supabase.ts
+        └── pages/        # index, product/[slug], cart, checkout, orders,
+                          # admin, login, size-guide, care
 ```
 
 ## 🗄️ Supabase Database Schema
@@ -61,21 +68,28 @@ Shara Beddings and Interiors
 
 **Key Features:**
 - RLS enforced on every table (see `supabase/policies.sql`)
-- Category-based product filtering
+- Category-based product filtering and search
 - Size guide and material care data
-- Review system with verified purchase tracking
+- Review system whose "verified purchase" badge is derived from delivered orders
+- Atomic order creation via `public.create_order()`: pricing, stock check and
+  decrement, order/item writes and cart clear in one transaction
 - JSON columns for flexible options (selected_options)
 
 ## 🔐 Security Model
 
 The API holds **no secrets and no privileged database key**. Each request builds
 a Supabase client carrying the caller's own JWT, so PostgREST executes it as
-that user and Row Level Security decides every row. Nothing bypasses RLS.
+that user and Row Level Security decides every row. There is exactly one
+deliberate exception: the `public.create_order()` SQL function is
+`security definer`, because it is the only write path into `orders` and
+`order_items` now that direct `INSERT` on both tables is revoked. It takes the
+customer from `auth.uid()` (never an argument), ignores any client-supplied
+totals/status/payment_status, and only `authenticated` may execute it.
 
 | Identity | Established by | Can do |
 |---|---|---|
 | `anon` | publishable key, no token | read the public catalogue only |
-| user | `Authorization: Bearer <user JWT>` | own profile, own cart, own orders, own reviews |
+| user | `Authorization: Bearer <user JWT>` | own profile, own cart, own orders (via `create_order`), own reviews |
 | admin | same JWT with `app_metadata.role = "admin"` | write the catalogue, all orders, storage uploads |
 
 - `SUPABASE_SERVICE_ROLE_KEY` is **not used anywhere** — not in `.env`, not in
@@ -85,13 +99,17 @@ that user and Row Level Security decides every row. Nothing bypasses RLS.
   [SUPABASE_SETUP.md](./SUPABASE_SETUP.md#creating-an-admin).
 - Public review reads use a denormalised `reviews.reviewer_name`, so the
   `profiles` table (names + phone numbers) is never exposed to anonymous
-  visitors.
-- Order totals are recomputed server-side from the products table; a client
-  cannot post its own price.
+  visitors. A trigger also overwrites `reviewer_name` and `verified_purchase` on
+  every review write, so a customer cannot award themselves the badge.
+- Orders cannot be forged: `INSERT` on `orders`/`order_items` is revoked from
+  `anon` and `authenticated`, and `create_order()` prices every line from the
+  `products` table, applies the database's own shipping/tax rules, locks and
+  decrements stock, and clears the cart in one transaction. Tax and shipping are
+  never read from the request body.
 
 ## 🔧 Custom Backend API (server.js)
 
-**24 API Endpoints.** 🔓 = public, 🔑 = signed-in user, 🛡️ = admin.
+**25 API Endpoints.** 🔓 = public, 🔑 = signed-in user, 🛡️ = admin.
 
 | Endpoint | Auth | Description |
 |----------|------|-------------|
@@ -105,10 +123,11 @@ that user and Row Level Security decides every row. Nothing bypasses RLS.
 | `GET /api/me` | 🔑 | Current user + role + profile |
 | `PUT /api/me` | 🔑 | Update own `full_name` / `phone` |
 | `GET /api/cart` | 🔑 | Own cart |
+| `GET /api/cart/totals` | 🔑 | Shipping/tax quote for the cart (same rules `create_order` uses) |
 | `POST /api/cart` | 🔑 | Add item (merges per user + product) |
 | `PATCH /api/cart/:item_id` | 🔑 | Set quantity |
 | `DELETE /api/cart/:item_id` | 🔑 | Remove item |
-| `POST /api/orders` | 🔑 | Create order (totals recomputed server-side) |
+| `POST /api/orders` | 🔑 | Create order atomically via `create_order` (server prices, stock, totals) |
 | `GET /api/orders` | 🔑 | Own order history |
 | `GET /api/orders/:userId` | 🔑 | Own orders (admin: anyone's) |
 | `POST /api/reviews` | 🔑 | Submit a review |
@@ -123,16 +142,24 @@ that user and Row Level Security decides every row. Nothing bypasses RLS.
 | `DELETE /api/admin/products/:id` | Delete product |
 | `GET /api/admin/orders` | All orders with items + product details |
 | `PUT /api/admin/orders/:id/status` | Update `status` / `payment_status` |
+| `DELETE /api/admin/products/:id/images/:imageId` | Remove a gallery photo (row + Storage object) |
+
+`POST`/`PUT /api/admin/products` accept multipart uploads: `image` (one hero
+photo, ≤ 4 MB, becomes `products.image_url`) and `images` (up to six gallery
+photos). Both are written to `product_images`, so the gallery table is populated
+and the product page shows the full set.
 
 > 🛡️ Every `/api/admin/*` route requires a Bearer token for an admin user
 > (`401` without a token, `403` for non-admins). RLS enforces the same rule
 > again at the database level.
 
 **Core Functionality:**
-- Product catalog with advanced filtering
+- Product catalog with category filtering and search
 - Shopping cart (persistent via Supabase)
-- Complete order management with Stripe integration ready
-- Review system
+- Atomic checkout with stock decrement and order history
+- Payment status tracking (no payment provider wired yet — orders start as
+  `pending`, admin updates them)
+- Review system with server-derived verified-purchase badge
 - Size guides and material care info
 
 ## 🌐 Frontend (Next.js)
@@ -141,12 +168,21 @@ that user and Row Level Security decides every row. Nothing bypasses RLS.
 
 | File | Purpose |
 |---|---|
-| `src/pages/_app.tsx` | Shell: `<AuthProvider>`, `Nav`, global stylesheet |
-| `src/pages/index.tsx` | Shop: hero, category chips, product grid (public API) |
-| `src/pages/product/[slug].tsx` | Detail: gallery, attributes, stock, reviews, add-to-cart |
-| `src/pages/cart.tsx` | Cart: quantity changes, remove, subtotal (requires login) |
+| `src/pages/_app.tsx` | Shell: `<AuthProvider>`, `Nav`, global stylesheet, footer links |
+| `src/pages/index.tsx` | Shop: hero, search, category chips, product grid (public API) |
+| `src/pages/product/[slug].tsx` | Detail: gallery, attributes, stock, reviews + review form, add-to-cart |
+| `src/pages/cart.tsx` | Cart: quantity changes, remove, server totals, link to checkout |
+| `src/pages/checkout.tsx` | Delivery form → `POST /api/orders` → redirect to order history |
+| `src/pages/orders.tsx` | Order history with status, line items, totals and address |
+| `src/pages/admin/login.tsx` | Dedicated admin sign-in (`/admin/login`); rejects non-admin accounts |
+| `src/pages/admin/dashboard.tsx` | Admin overview (`/admin/dashboard`): stats, recent orders, low stock, quick actions |
+| `src/pages/admin/products.tsx` | Admin products (`/admin/products`): product CRUD + gallery upload/delete |
+| `src/pages/admin/orders.tsx` | Admin orders (`/admin/orders`): order + payment status updates |
+| `src/components/admin/AdminLayout.tsx` | Admin shell: separate admin header (dark) + side navigation; guards `/admin/*` |
+| `src/pages/size-guide.tsx` | Size guide tables by category (`GET /api/size-guide`) |
+| `src/pages/care.tsx` | Material care cards (`GET /api/material-info`) |
 | `src/pages/login.tsx` | Sign in / sign up via Supabase Auth |
-| `src/lib/api.ts` | Typed `fetch` wrapper (`apiFetch`, `ApiError`, `formatPrice`) |
+| `src/lib/api.ts` | Typed `fetch` wrapper (`apiFetch`, `ApiError`, `formatPrice`, cart update event) |
 | `src/lib/supabase.ts` | Browser Supabase client (publishable key + auth only) |
 | `src/lib/auth.tsx` | `useAuth()`: session, role, `signIn`/`signUp`/`signOut`, `authedFetch` |
 
@@ -158,8 +194,12 @@ Two things are deliberate:
 - **Photos are plain `<img>` tags**, not `next/image`, so the free Vercel
   image-optimizer quota is not spent on a fixed catalogue.
 
-**Still to build:** checkout (`POST /api/orders`), order history, and an admin UI
-for products.
+Pages set their own `<title>`/`<meta description>` via `next/head`, but data is
+still fetched client-side (no SSR/ISR), so product pages are not independently
+indexable by search engines yet.
+
+**Still to build:** payment provider integration (Stripe or similar), SSR/ISR for
+SEO, and email notifications.
 
 ## 🚀 Deployment on Vercel
 
@@ -278,36 +318,58 @@ Is that enough for a real bedding shop?
 
 ### Backend
 ```bash
-cd /shara-bededdings
-npm install  # Installs express, pg, @supabase/supabase-js, etc.
+cd "/Users/mac/Documents/Shara Beddings"
+npm install  # express, @supabase/supabase-js, multer, etc.
+npm test     # unit tests: API helpers + SQL invariants (no network needed)
 node server.js  # Or: npm start
 ```
 
 Open http://localhost:3001 and you get a JSON index of every route, grouped by
 who may call it. There is no HTML page at the API root by design — the storefront
 is a separate deployment, so `http://localhost:3001` is not meant to be browsed
-for products; that is http://localhost:3002.
+for products; the shop itself is on http://localhost:3000 (see below).
 
 ### Frontend
 ```bash
 cd frontend
 npm install
 cp env.example .env.local   # then fill in the two Supabase values
-npm run dev                 # http://localhost:3002
+npm run dev                 # http://localhost:3000 (next free port if 3000 is taken)
 ```
 
 ### Running both together (dev)
 
-Start the API first, then the storefront. Ports are fixed in the scripts so the
-two never collide, and so they do not fight with other projects on port 3000:
+From the repo root, one command starts both:
+
+```bash
+npm run dev
+```
 
 | Process | Command | URL |
 |---|---|---|
-| API | `npm run dev` (repo root) | http://localhost:3001 |
-| Storefront | `npm run dev` (in `frontend/`) | http://localhost:3002 |
+| API | `npm run dev` (root launcher) or `npm run dev:api` | http://localhost:3001 |
+| Storefront | `npm run dev` (root launcher) or `npm run dev` in `frontend/` | http://localhost:3000 |
 
-The API's port comes from `PORT` in the root `.env`. `frontend/.env.local` must
-point at it:
+`npm run dev` at the root is a small launcher (`scripts/dev.js`) that runs
+`node server.js` and `next dev` side by side and stops both on Ctrl+C. The
+storefront uses Next's default port **3000** and automatically moves to the next
+free port if something else is already on 3000 — the port is not pinned. To pick
+a port yourself:
+
+```bash
+npm run dev -- -p 4000        # storefront on 4000
+WEB_PORT=4000 npm run dev     # same, via environment variable
+API_PORT=3100 npm run dev     # API on 3100 (storefront gets the matching URL)
+```
+
+The API port comes from `API_PORT`, else `PORT` in the root `.env` (3001). The
+launcher passes the matching `NEXT_PUBLIC_API_URL` to the storefront, so moving
+the API does not require editing `frontend/.env.local`. If an API from this
+project is already listening on that port (for example started separately with
+`npm run dev:api`), the launcher reuses it instead of failing.
+
+Running the two in separate terminals works the same way; in that case
+`frontend/.env.local` must point at the API:
 
 ```bash
 NEXT_PUBLIC_API_URL=http://localhost:3001
@@ -336,11 +398,12 @@ built-in sender's rate limit (a couple of messages per hour), which otherwise
 returns `over_email_send_rate_limit` after a few test signups. Set it back to
 `true` and push again before real customers arrive.
 
-Two throwaway accounts exist for testing:
+Three throwaway accounts exist for testing:
 
 | Account | Role | Password |
 |---|---|---|
 | `dev.customer@shara-beddings.dev` | customer | `SharaDevTest123!` |
+| `dev.shopper@shara-beddings.dev` | customer | `SharaDevTest123!` |
 | `dev.admin@shara-beddings.dev` | admin | `SharaDevTest123!` |
 
 They never receive mail, so they only work while confirmations are off. Remove
@@ -355,57 +418,64 @@ them with `delete from auth.users where email like 'dev.%@shara-beddings.dev'`
 | `scripts/promote-admin.sh <email>` | Sets `app_metadata.role = "admin"` for an existing account (same effect as the dashboard) and confirms it stuck. Sign out and back in afterwards — the claim is baked into the token at sign-in. |
 | `scripts/get-token.sh <email> <password>` | Prints just the access token, for curl. Tokens last an hour and carry the role from sign-in time, so re-run after a promotion. |
 
-Both need the root `.env` (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`) and
+All three need the root `.env` (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`) and
 `.env.migration` (`SUPABASE_DB_PASSWORD`).
 
 ### Supabase
 1. Create a project at supabase.com (this app uses `shara-bededdings`, ref
    `dlnnvvnotebhcnhsnqxh`)
 2. Apply, in order:
-   - `supabase/schema.sql` — tables, indexes, triggers, storage bucket
+   - `supabase/schema.sql` — tables, indexes, triggers, storage bucket, plus
+     `order_shipping`/`order_totals`/`create_order`, the review trigger and the
+     nullable `order_items.product_id`
    - `supabase/seed.sql` — 7 categories, size guide, material care
-   - `supabase/policies.sql` — **RLS + policies; do not skip this**
+   - `supabase/policies.sql` — **RLS, revokes and function grants; do not skip this**
 3. Get the publishable key from Project Settings → API Keys
 4. Promote your own account to admin (`app_metadata.role = "admin"`) — see
    [SUPABASE_SETUP.md](./SUPABASE_SETUP.md#creating-an-admin)
 
 ## 🎯 Features Ready for Shara Beddings
 
-✅ Product catalog with size/color/material filtering  
-✅ Shopping cart with persistent storage  
-✅ Order management with payment tracking  
-✅ Size guide calculator by category  
-✅ Material care instructions database  
-✅ Product review system  
+✅ Product catalog with category filtering and search  
+✅ Shopping cart with persistent storage and server-side totals  
+✅ Atomic checkout with stock checks and decrement  
+✅ Order history for customers, order management for admins (`/admin/dashboard`)  
+✅ Admin UI for products, gallery photos and order statuses  
+✅ Size guide and material care pages  
+✅ Product reviews with server-derived verified-purchase badge  
 ✅ Category-based product organization  
 ✅ Full API for frontend consumption  
+✅ Unit tests for API helpers and SQL invariants (`npm test`)  
 ✅ Vercel-ready deployment configuration  
 ✅ Supabase database schema complete  
 
 ## 🛠️ Next Steps
 
-1. **Checkout page** — collect shipping address and call `POST /api/orders`,
-   then clear the cart. Do this together with the atomic-order work below.
-2. **Admin UI** — the admin API is complete but only reachable by `curl`; see
-   [AdminPanel.md](./AdminPanel.md).
-3. **Order history** — `GET /api/orders` is implemented and unused by the UI yet.
-4. **Integrate a payment provider** (Stripe or preferred).
-5. **Replace the `DEV-` placeholder products** with real stock and photos.
-6. **Launch and iterate** based on customer feedback.
+1. **Integrate a payment provider** (Stripe Checkout + webhook updating
+   `payment_status`, or a local provider). Orders currently start as `pending`.
+2. **Replace the `DEV-` placeholder products** with real stock and photos via
+   `/admin/dashboard`, then remove the `dev.*` test accounts and turn email
+   confirmation back on (`supabase/config.toml`).
+3. **Deploy both projects to Vercel** (API root + `frontend/`) with
+   `NEXT_PUBLIC_API_URL` pointing at the API domain.
+4. **Add email notifications** (order confirmation, shipped) — needs SMTP or a
+   provider.
+5. **Launch and iterate** based on customer feedback.
 
 ## 📌 Remaining Known Issues
 
+- No payment provider is integrated yet. Orders are recorded with
+  `payment_status = 'pending'` and the shop updates them from `/admin/dashboard`.
 - Checkout is authenticated-only; there is no guest checkout path.
-- `POST /api/orders` is not atomic (order insert + item insert are separate
-  requests to PostgREST) and does not decrement stock. It also trusts the
-  browser for tax and shipping amounts (prices are recomputed server-side).
+- Catalogue and product pages render client-side (no SSR/ISR), so product pages
+  are not independently indexable by search engines yet. Titles/meta are set per
+  page.
 - Image uploads through the API are capped at 4 MB by Vercel's request body
   limit; larger originals need a direct browser→Supabase Storage upload.
-- The `product_images` gallery table is never populated; only
-  `products.image_url` is written, so the detail page shows one photo plus
-  whatever exists in that table.
-- Catalogue pages render client-side (no SSR/ISR), so product pages are not
-  independently indexable by search engines yet.
+- The Supabase Free project pauses after 7 days without activity; hit
+  `/api/categories` from an uptime monitor or move to Pro.
+- `supabase/config.toml` keeps email confirmation off for the dev project; turn
+  it on before real customers sign up.
 
 ## 📞 Support
 

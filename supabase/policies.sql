@@ -153,10 +153,13 @@ create policy orders_select on public.orders
   for select to authenticated
   using (user_id = auth.uid() or public.is_admin());
 
+-- Direct INSERT is deliberately NOT allowed. Orders are written only through
+-- public.create_order() (security definer), which recomputes totals from the
+-- products table, validates and decrements stock, and clears the cart in one
+-- transaction. Without this a signed-in user could POST straight to
+-- /rest/v1/orders with status 'delivered', payment_status 'paid' and total 0.
 drop policy if exists orders_insert on public.orders;
-create policy orders_insert on public.orders
-  for insert to authenticated
-  with check (user_id = auth.uid());
+revoke insert on public.orders from anon, authenticated;
 
 drop policy if exists orders_admin_update on public.orders;
 create policy orders_admin_update on public.orders
@@ -184,15 +187,9 @@ create policy order_items_select on public.order_items
     )
   );
 
+-- Same rule as orders: line items are created only by public.create_order().
 drop policy if exists order_items_insert on public.order_items;
-create policy order_items_insert on public.order_items
-  for insert to authenticated
-  with check (
-    exists (
-      select 1 from public.orders o
-      where o.id = order_items.order_id and o.user_id = auth.uid()
-    )
-  );
+revoke insert on public.order_items from anon, authenticated;
 
 drop policy if exists order_items_admin_write on public.order_items;
 create policy order_items_admin_write on public.order_items
@@ -209,6 +206,9 @@ create policy reviews_read on public.reviews
   for select to anon, authenticated
   using (true);
 
+-- verified_purchase and reviewer_name are overwritten by the
+-- trg_reviews_server_fields trigger (schema.sql), so the values a client sends
+-- for them are ignored - a user cannot award themselves "Verified purchase".
 drop policy if exists reviews_insert_own on public.reviews;
 create policy reviews_insert_own on public.reviews
   for insert to authenticated
@@ -276,3 +276,18 @@ drop policy if exists product_images_storage_delete on storage.objects;
 create policy product_images_storage_delete on storage.objects
   for delete to authenticated
   using (bucket_id = 'product-images' and public.is_admin());
+
+-- 12. order functions ---------------------------------------------------------
+-- create_order() is SECURITY DEFINER, which is the one deliberate exception to
+-- "every query runs as the caller": it is the single write path into orders and
+-- order_items now that direct INSERT is revoked. It takes the customer from
+-- auth.uid(), never from an argument, and ignores client-supplied totals,
+-- status and payment_status. Only signed-in callers may execute it.
+revoke all on function public.create_order(jsonb, jsonb, jsonb, text, text, text, text) from public, anon;
+grant execute on function public.create_order(jsonb, jsonb, jsonb, text, text, text, text) to authenticated;
+
+revoke all on function public.order_totals(numeric) from public, anon;
+grant execute on function public.order_totals(numeric) to authenticated;
+
+revoke all on function public.order_shipping(numeric) from public, anon;
+grant execute on function public.order_shipping(numeric) to authenticated;

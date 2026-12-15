@@ -54,6 +54,10 @@ export type Product = {
   image_url: string | null;
   categories: { name: string; slug: string } | null;
   product_images?: ProductImage[];
+  /** Mean review score (1–5, one decimal), or null when there are no reviews. */
+  average_rating?: number | null;
+  /** Number of customers who have reviewed the product. */
+  review_count?: number;
 };
 
 export type CartItem = {
@@ -73,6 +77,16 @@ export type OrderItem = {
   quantity: number;
   price: number | string;
   selected_options: Record<string, unknown> | null;
+  products?: { id: string; name: string; slug: string; image_url?: string | null } | null;
+};
+
+/** Quote returned by GET /api/cart/totals and used by create_order. */
+export type CartTotals = {
+  subtotal: number;
+  tax: number;
+  shipping: number;
+  total: number;
+  free_shipping_threshold: number;
 };
 
 export type Order = {
@@ -92,6 +106,22 @@ export type Order = {
   notes: string | null;
   created_at: string;
   order_items?: OrderItem[];
+};
+
+export type Profile = {
+  id: string;
+  full_name: string;
+  phone: string | null;
+  created_at: string;
+  updated_at: string | null;
+};
+
+/** Response from GET /api/me: auth user plus the matching profiles row. */
+export type Me = {
+  id: string;
+  email: string | null;
+  role: string;
+  profile: Profile | null;
 };
 
 export type Review = {
@@ -176,6 +206,16 @@ export function toNumber(value: number | string | null | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+/**
+ * Tells the nav (and any other listener) that the cart changed, so the header
+ * count refreshes after an add, quantity change, removal or checkout.
+ */
+export function notifyCartUpdated(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('shara:cart-updated'));
+  }
+}
+
 /** Formats a price. Numeric columns arrive as strings or numbers, never both. */
 export function formatPrice(value: number | string | null | undefined): string {
   const amount = toNumber(value);
@@ -189,4 +229,16 @@ export function formatPrice(value: number | string | null | undefined): string {
   } catch {
     return `${CURRENCY} ${amount.toFixed(2)}`;
   }
+}
+
+/** Whole-number percentage off when the former/compare-at price is higher. */
+export function discountPercent(
+  price: number | string | null | undefined,
+  compareAtPrice: number | string | null | undefined
+): number | null {
+  const current = toNumber(price);
+  const former = toNumber(compareAtPrice);
+  if (former <= current || former <= 0) return null;
+  const percent = Math.round(((former - current) / former) * 100);
+  return percent > 0 ? percent : null;
 }

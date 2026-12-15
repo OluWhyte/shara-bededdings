@@ -56,7 +56,7 @@ CHECK="$(supabase db query --remote="$PROJECT_REF" --read-only -o csv \
 
 if [ -z "$CHECK" ]; then
   echo
-  echo "No user with that email. Sign up first at http://localhost:3002/login,"
+  echo "No user with that email. Sign up first at http://localhost:3000/login,"
   echo "then run this again."
   exit 1
 fi
@@ -65,7 +65,7 @@ echo "  $CHECK"
 case "$CHECK" in
   *",admin,"*)
     echo
-    echo "Done. Now sign out and back in at http://localhost:3002/login so the new"
+    echo "Done. Now sign out and back in at http://localhost:3000/login so the new"
     echo "claim reaches your token (an existing token keeps the old claim), then run:"
     echo "  ./scripts/admin-check.sh $EMAIL '<password>'"
     ;;

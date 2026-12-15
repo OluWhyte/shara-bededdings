@@ -1,6 +1,13 @@
 import { useState, type FormEvent } from 'react';
+import Head from 'next/head';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
+import Alert from '@/components/ui/Alert';
+import Button from '@/components/ui/Button';
+import Card from '@/components/ui/Card';
+import { fieldLabelClass, Input } from '@/components/ui/Field';
+import PageHeader from '@/components/ui/PageHeader';
+import Skeleton from '@/components/ui/Skeleton';
 import { supabaseConfigError } from '@/lib/supabase';
 import { useAuth } from '@/lib/auth';
 
@@ -9,7 +16,11 @@ type Mode = 'signin' | 'signup';
 export default function LoginPage() {
   const router = useRouter();
   const { signIn, signUp, user, loading, configured } = useAuth();
-  const next = typeof router.query.next === 'string' ? router.query.next : '/';
+  // Only in-app paths are accepted for the post-login redirect. An absolute URL
+  // or protocol-relative path like "//evil.example" would make this page an
+  // open redirect, so anything that is not a single-slash path becomes "/".
+  const rawNext = typeof router.query.next === 'string' ? router.query.next : '/';
+  const next = rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '/';
 
   const [mode, setMode] = useState<Mode>('signin');
   const [fullName, setFullName] = useState('');
@@ -49,119 +60,116 @@ export default function LoginPage() {
   }
 
   if (loading) {
-    return <div className="mx-auto h-64 max-w-md animate-pulse rounded-xl bg-white" />;
+    return <Skeleton className="mx-auto h-64 max-w-md" />;
   }
 
   if (user) {
     return (
-      <div className="mx-auto max-w-md rounded-xl border border-stone-200 bg-white p-6 text-center">
-        <p className="text-stone-600">
-          You are signed in as <span className="font-medium">{user.email}</span>.
-        </p>
-        <Link href={next} className="mt-4 inline-block text-sm font-medium underline">
-          Continue
-        </Link>
-      </div>
+      <Card className="mx-auto max-w-md p-5 text-center sm:p-6">
+        <p className="text-muted">You are already signed in.</p>
+        <div className="mt-4 flex flex-col items-center gap-2">
+          <Link href={next} className="text-sm font-medium text-ink underline">
+            Continue
+          </Link>
+        </div>
+      </Card>
     );
   }
 
   return (
     <div className="mx-auto max-w-md">
-      <h1 className="text-2xl font-semibold tracking-tight">
-        {mode === 'signin' ? 'Sign in' : 'Create an account'}
-      </h1>
-      <p className="mt-1 text-sm text-stone-500">
-        Your cart and orders are tied to your account, so you need one to buy.
-      </p>
+      <Head>
+        <title>
+          {mode === 'signin' ? 'Sign in' : 'Create an account'} | Shara Beddings
+        </title>
+      </Head>
+      <PageHeader
+        title={mode === 'signin' ? 'Sign in' : 'Create an account'}
+        description="Your cart and orders are tied to your account, so you need one to buy."
+      />
 
       {!configured && (
-        <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+        <Alert tone="warning" className="mt-4">
           {supabaseConfigError}
-        </div>
+        </Alert>
       )}
 
-      <form
+      <Card
+        as="form"
         onSubmit={(event) => void handleSubmit(event)}
-        className="mt-6 space-y-4 rounded-xl border border-stone-200 bg-white p-6"
+        className="mt-6 space-y-4 p-5 sm:p-6"
       >
         {mode === 'signup' && (
-          <label className="block text-sm">
-            <span className="font-medium text-stone-700">Full name</span>
-            <input
+          <label className={fieldLabelClass}>
+            Full name
+            <Input
               type="text"
               value={fullName}
               onChange={(event) => setFullName(event.target.value)}
               autoComplete="name"
-              className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 outline-none focus:border-stone-900"
               placeholder="Ada Obi"
             />
           </label>
         )}
 
-        <label className="block text-sm">
-          <span className="font-medium text-stone-700">Email</span>
-          <input
+        <label className={fieldLabelClass}>
+          Email
+          <Input
             type="email"
             required
             value={email}
             onChange={(event) => setEmail(event.target.value)}
             autoComplete="email"
-            className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 outline-none focus:border-stone-900"
             placeholder="you@example.com"
           />
         </label>
 
-        <label className="block text-sm">
-          <span className="font-medium text-stone-700">Password</span>
-          <input
+        <label className={fieldLabelClass}>
+          Password
+          <Input
             type="password"
             required
             minLength={6}
             value={password}
             onChange={(event) => setPassword(event.target.value)}
             autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
-            className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 outline-none focus:border-stone-900"
             placeholder="At least 6 characters"
           />
         </label>
 
         {error && (
-          <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
+          <Alert tone="error" role="alert">
             {error}
-          </p>
+          </Alert>
         )}
         {notice && (
-          <p className="rounded-lg bg-green-50 px-3 py-2 text-sm text-green-800" role="status">
+          <Alert tone="success" role="status">
             {notice}
-          </p>
+          </Alert>
         )}
 
-        <button
-          type="submit"
-          disabled={submitting || !configured}
-          className="w-full rounded-lg bg-stone-900 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-stone-700 disabled:cursor-not-allowed disabled:opacity-50"
-        >
+        <Button type="submit" variant="primary" size="block" disabled={submitting || !configured}>
           {submitting
             ? 'Working…'
             : mode === 'signin'
               ? 'Sign in'
               : 'Create account'}
-        </button>
-      </form>
+        </Button>
+      </Card>
 
-      <p className="mt-4 text-center text-sm text-stone-500">
+      <p className="mt-4 text-center text-sm text-subtle">
         {mode === 'signin' ? 'No account yet?' : 'Already registered?'}{' '}
-        <button
-          type="button"
+        <Button
+          variant="link"
+          size="inline"
           onClick={() => {
             setMode(mode === 'signin' ? 'signup' : 'signin');
             setError(null);
             setNotice(null);
           }}
-          className="font-medium text-stone-900 underline"
         >
           {mode === 'signin' ? 'Create one' : 'Sign in'}
-        </button>
+        </Button>
       </p>
     </div>
   );

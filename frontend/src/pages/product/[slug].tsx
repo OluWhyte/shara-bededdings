@@ -1,7 +1,25 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import Head from 'next/head';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
-import { ApiError, apiFetch, formatPrice, toNumber, type Product, type Review } from '@/lib/api';
+import Alert from '@/components/ui/Alert';
+import Badge from '@/components/ui/Badge';
+import Button from '@/components/ui/Button';
+import Card from '@/components/ui/Card';
+import { Input, Select, Textarea } from '@/components/ui/Field';
+import LinkButton from '@/components/ui/LinkButton';
+import Skeleton from '@/components/ui/Skeleton';
+import StarRating from '@/components/ui/StarRating';
+import {
+  ApiError,
+  apiFetch,
+  discountPercent,
+  formatPrice,
+  notifyCartUpdated,
+  toNumber,
+  type Product,
+  type Review
+} from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 
 export default function ProductPage() {
@@ -16,12 +34,31 @@ export default function ProductPage() {
   const [adding, setAdding] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
+  const [rating, setRating] = useState(5);
+  const [reviewTitle, setReviewTitle] = useState('');
+  const [reviewText, setReviewText] = useState('');
+  const [reviewSubmitting, setReviewSubmitting] = useState(false);
+  const [reviewMessage, setReviewMessage] = useState<string | null>(null);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+
+  const loadReviews = useCallback(async (productId: string) => {
+    try {
+      setReviews(
+        await apiFetch<Review[]>(`/api/products/${encodeURIComponent(productId)}/reviews`)
+      );
+    } catch {
+      // Reviews are optional; keep the product page usable if they fail.
+    }
+  }, []);
+
   useEffect(() => {
     if (!slug) return;
     let active = true;
     setLoading(true);
     setError(null);
     setReviews([]);
+    setReviewMessage(null);
+    setReviewError(null);
 
     void (async () => {
       try {
@@ -31,14 +68,7 @@ export default function ProductPage() {
 
         // Reviews are looked up by product id (the API route is
         // /api/products/:productId/reviews), so this waits for the product.
-        try {
-          const nextReviews = await apiFetch<Review[]>(
-            `/api/products/${encodeURIComponent(nextProduct.id)}/reviews`
-          );
-          if (active) setReviews(nextReviews);
-        } catch {
-          if (active) setReviews([]);
-        }
+        if (active) await loadReviews(nextProduct.id);
       } catch (caught) {
         if (!active) return;
         setError(
@@ -56,7 +86,7 @@ export default function ProductPage() {
     return () => {
       active = false;
     };
-  }, [slug]);
+  }, [slug, loadReviews]);
 
   const addToCart = useCallback(async () => {
     if (!product) return;
@@ -68,6 +98,7 @@ export default function ProductPage() {
         body: JSON.stringify({ product_id: product.id, quantity: 1 })
       });
       setMessage('Added to your cart.');
+      notifyCartUpdated();
     } catch (caught) {
       setMessage(caught instanceof Error ? caught.message : 'Could not add this to your cart.');
     } finally {
@@ -75,73 +106,131 @@ export default function ProductPage() {
     }
   }, [authedFetch, product]);
 
+  async function submitReview(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!product) return;
+    setReviewSubmitting(true);
+    setReviewError(null);
+    setReviewMessage(null);
+    try {
+      await authedFetch('/api/reviews', {
+        method: 'POST',
+        body: JSON.stringify({
+          product_id: product.id,
+          rating,
+          title: reviewTitle.trim() || undefined,
+          review_text: reviewText.trim()
+        })
+      });
+      setRating(5);
+      setReviewTitle('');
+      setReviewText('');
+      setReviewMessage('Thanks — your review is live.');
+      await loadReviews(product.id);
+    } catch (caught) {
+      setReviewError(caught instanceof Error ? caught.message : 'Could not post your review.');
+    } finally {
+      setReviewSubmitting(false);
+    }
+  }
+
   if (loading) {
-    return <div className="h-64 animate-pulse rounded-xl border border-stone-200 bg-white" />;
+    return <Skeleton className="h-64" />;
   }
 
   if (error || !product) {
     return (
-      <div className="rounded-xl border border-stone-200 bg-white px-6 py-16 text-center">
-        <p className="text-stone-600">{error ?? 'Product not found.'}</p>
-        <Link href="/" className="mt-4 inline-block text-sm font-medium underline">
+      <Card className="px-6 py-16 text-center">
+        <p className="text-muted">{error ?? 'Product not found.'}</p>
+        <Link href="/" className="mt-4 inline-block text-sm font-medium text-ink underline">
           Back to the shop
         </Link>
-      </div>
+      </Card>
     );
   }
 
   const price = toNumber(product.price);
   const compareAt = product.compare_at_price ? toNumber(product.compare_at_price) : null;
+  const discount = discountPercent(price, compareAt);
   const soldOut = product.stock_quantity <= 0;
+  const reviewCount = reviews.length || toNumber(product.review_count);
+  const averageRating = reviews.length
+    ? Math.round(
+        (reviews.reduce((sum, review) => sum + toNumber(review.rating), 0) / reviews.length) * 10
+      ) / 10
+    : toNumber(product.average_rating);
   const gallery = (product.product_images ?? []).slice().sort((a, b) => {
     if (a.is_primary === b.is_primary) return (a.sort_order ?? 0) - (b.sort_order ?? 0);
     return a.is_primary ? -1 : 1;
   });
-  const images = [product.image_url, ...gallery.map((image) => image.url)].filter(
-    (url): url is string => Boolean(url)
+  // The hero image is also mirrored into product_images as the primary row, so
+  // duplicate URLs are removed before rendering the gallery.
+  const images = Array.from(
+    new Set(
+      [product.image_url, ...gallery.map((image) => image.url)].filter(
+        (url): url is string => Boolean(url)
+      )
+    )
   );
 
   return (
-    <div className="grid grid-cols-1 gap-10 lg:grid-cols-2">
+    <div className="grid grid-cols-1 gap-8 md:grid-cols-2 md:gap-10">
+      <Head>
+        <title>{`${product.name} | Shara Beddings`}</title>
+        <meta
+          name="description"
+          content={product.short_description || product.description || product.name}
+        />
+      </Head>
       <div className="space-y-3">
-        <div className="aspect-[4/3] overflow-hidden rounded-xl border border-stone-200 bg-stone-100">
+        <Card tone="canvas" className="aspect-[4/3] overflow-hidden">
           {images[0] ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={images[0]} alt={product.name} className="h-full w-full object-cover" />
           ) : (
-            <div className="flex h-full items-center justify-center text-xs uppercase tracking-widest text-stone-400">
+            <div className="flex h-full items-center justify-center text-xs uppercase tracking-widest text-faint">
               No photo yet
             </div>
           )}
-        </div>
+        </Card>
         {images.length > 1 && (
-          <div className="grid grid-cols-4 gap-3">
+          <div className="grid grid-cols-4 gap-2 sm:gap-3">
             {images.slice(1, 5).map((url) => (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                key={url}
-                src={url}
-                alt={`${product.name} detail`}
-                className="aspect-square w-full rounded-lg border border-stone-200 object-cover"
-              />
+              <Card key={url} tone="canvas" className="aspect-square overflow-hidden">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={url}
+                  alt={`${product.name} detail`}
+                  className="h-full w-full object-cover"
+                />
+              </Card>
             ))}
           </div>
         )}
       </div>
       <div>
-        <p className="text-xs uppercase tracking-wide text-stone-400">
-          {product.categories?.name ?? product.brand ?? 'Shara'}
+        {/* Brand is intentionally not shown on the product page; category only. */}
+        <p className="text-xs uppercase tracking-wide text-faint">
+          {product.categories?.name}
         </p>
-        <h1 className="mt-2 text-3xl font-semibold tracking-tight">{product.name}</h1>
+        <h1 className="mt-2 break-words text-2xl font-semibold tracking-tight sm:text-3xl">
+          {product.name}
+        </h1>
 
-        <div className="mt-4 flex items-baseline gap-3">
-          <span className="text-2xl font-semibold">{formatPrice(price)}</span>
+        <div className="mt-4 flex flex-wrap items-baseline gap-3">
           {compareAt !== null && compareAt > price && (
-            <span className="text-stone-400 line-through">{formatPrice(compareAt)}</span>
+            <span className="text-base text-faint line-through">{formatPrice(compareAt)}</span>
+          )}
+          <span className="text-2xl font-semibold text-ink">{formatPrice(price)}</span>
+          {discount !== null && (
+            <span className="text-base font-semibold text-success-800">{discount}% off</span>
           )}
         </div>
+        <StarRating rating={averageRating} count={reviewCount} size="md" className="mt-2" />
 
-        <p className="mt-4 text-stone-600">{product.description || product.short_description}</p>
+        <p className="mt-4 break-words text-muted">
+          {product.description || product.short_description}
+        </p>
 
         <dl className="mt-6 grid grid-cols-1 gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
           {[
@@ -153,14 +242,17 @@ export default function ProductPage() {
           ]
             .filter(([, value]) => Boolean(value))
             .map(([label, value]) => (
-              <div key={label} className="flex justify-between border-b border-stone-100 py-1">
-                <dt className="text-stone-400">{label}</dt>
-                <dd className="font-medium text-stone-700">{value}</dd>
+              <div
+                key={label}
+                className="flex justify-between gap-4 border-b border-sand-100 py-1"
+              >
+                <dt className="shrink-0 text-faint">{label}</dt>
+                <dd className="min-w-0 break-words text-right font-medium text-label">{value}</dd>
               </div>
             ))}
         </dl>
 
-        <p className="mt-4 text-sm text-stone-500">
+        <p className="mt-4 text-sm text-subtle">
           {soldOut
             ? 'Out of stock.'
             : product.stock_quantity <= (product.low_stock_threshold ?? 0)
@@ -169,60 +261,139 @@ export default function ProductPage() {
         </p>
 
         {user ? (
-          <button
-            type="button"
+          <Button
+            variant="primary"
+            size="hero"
             onClick={() => void addToCart()}
             disabled={adding || soldOut}
-            className="mt-6 w-full rounded-lg bg-stone-900 px-5 py-3 text-sm font-medium text-white transition-colors hover:bg-stone-700 disabled:cursor-not-allowed disabled:opacity-50"
+            className="mt-6"
           >
             {soldOut ? 'Sold out' : adding ? 'Adding…' : 'Add to cart'}
-          </button>
+          </Button>
         ) : (
-          <Link
+          <LinkButton
             href={`/login?next=/product/${product.slug}`}
-            className="mt-6 block w-full rounded-lg bg-stone-900 px-5 py-3 text-center text-sm font-medium text-white hover:bg-stone-700"
+            variant="primary"
+            size="hero"
+            className="mt-6"
           >
             {configured ? 'Sign in to buy' : 'Sign in (Supabase not configured)'}
-          </Link>
+          </LinkButton>
         )}
 
-        {message && <p className="mt-3 text-sm text-stone-600">{message}</p>}
+        {message && <p className="mt-3 text-sm text-muted">{message}</p>}
 
         {product.care_instructions && (
-          <div className="mt-6 rounded-lg bg-white px-4 py-3 text-sm text-stone-500">
-            <p className="font-medium text-stone-700">Care</p>
+          <Card className="mt-6 px-4 py-3 text-sm text-subtle">
+            <p className="font-medium text-muted">Care</p>
             <p className="mt-1">{product.care_instructions}</p>
-          </div>
+          </Card>
         )}
       </div>
-      <section className="lg:col-span-2">
+      <section className="md:col-span-2">
         <h2 className="mb-3 text-lg font-semibold">Reviews</h2>
         {reviews.length === 0 ? (
-          <p className="text-sm text-stone-500">No reviews yet.</p>
+          <p className="text-sm text-subtle">No reviews yet.</p>
         ) : (
           <ul className="space-y-3">
-            {reviews.map((review) => (
-              <li key={review.id} className="rounded-xl border border-stone-200 bg-white p-4">
-                <div className="flex flex-wrap items-center gap-2 text-sm">
-                  <span aria-label={`${review.rating} out of 5`} className="text-amber-500">
-                    {'★'.repeat(Math.max(0, Math.min(5, review.rating)))}
-                    <span className="text-stone-300">
-                      {'★'.repeat(5 - Math.max(0, Math.min(5, review.rating)))}
+            {reviews.map((review) => {
+              const stars = Math.max(0, Math.min(5, review.rating));
+              return (
+                <Card as="li" key={review.id} className="p-4">
+                  <div className="flex flex-wrap items-center gap-2 text-sm">
+                    <span aria-label={`${review.rating} out of 5`} className="text-accent-500">
+                      {'★'.repeat(stars)}
+                      <span className="text-sand-300">{'★'.repeat(5 - stars)}</span>
                     </span>
-                  </span>
-                  <span className="font-medium">{review.reviewer_name ?? 'Customer'}</span>
-                  {review.verified_purchase && (
-                    <span className="rounded bg-green-100 px-1.5 py-0.5 text-xs text-green-700">
-                      Verified purchase
-                    </span>
+                    <span className="font-medium">{review.reviewer_name ?? 'Customer'}</span>
+                    {review.verified_purchase && (
+                      <Badge tone="success" shape="chip">
+                        Verified purchase
+                      </Badge>
+                    )}
+                  </div>
+                  {review.title && (
+                    <p className="mt-2 break-words font-medium">{review.title}</p>
                   )}
-                </div>
-                {review.title && <p className="mt-2 font-medium">{review.title}</p>}
-                {review.review_text && <p className="mt-1 text-stone-600">{review.review_text}</p>}
-              </li>
-            ))}
+                  {review.review_text && (
+                    <p className="mt-1 break-words text-muted">{review.review_text}</p>
+                  )}
+                </Card>
+              );
+            })}
           </ul>
         )}
+
+        {user ? (
+          <Card
+            as="form"
+            onSubmit={(event) => void submitReview(event)}
+            className="mt-6 space-y-3 p-4"
+          >
+            <h3 className="font-medium">Write a review</h3>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="text-sm">
+                <span className="text-subtle">Rating</span>
+                <Select
+                  variant="inline"
+                  value={rating}
+                  onChange={(event) => setRating(Number(event.target.value))}
+                  className="ml-2"
+                >
+                  {[5, 4, 3, 2, 1].map((value) => (
+                    <option key={value} value={value}>
+                      {value} star{value === 1 ? '' : 's'}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+              <Input
+                variant="bare"
+                type="text"
+                value={reviewTitle}
+                onChange={(event) => setReviewTitle(event.target.value)}
+                maxLength={150}
+                placeholder="Title (optional)"
+                aria-label="Review title"
+                className="min-w-[12rem] flex-1"
+              />
+            </div>
+            <Textarea
+              variant="bare"
+              required
+              value={reviewText}
+              onChange={(event) => setReviewText(event.target.value)}
+              maxLength={2000}
+              rows={3}
+              placeholder="How did it feel, wash and wear?"
+              aria-label="Review"
+            />
+            {reviewError && (
+              <Alert tone="error" role="alert">
+                {reviewError}
+              </Alert>
+            )}
+            {reviewMessage && (
+              <Alert tone="success" role="status">
+                {reviewMessage}
+              </Alert>
+            )}
+            <Button type="submit" variant="primary" size="lg" disabled={reviewSubmitting}>
+              {reviewSubmitting ? 'Posting…' : 'Post review'}
+            </Button>
+            <p className="text-xs text-faint">
+              The &ldquo;Verified purchase&rdquo; badge is added automatically once you have a
+              delivered order for this product.
+            </p>
+          </Card>
+        ) : configured ? (
+          <p className="mt-6 text-sm text-subtle">
+            <Link href={`/login?next=/product/${product.slug}`} className="font-medium text-ink underline">
+              Sign in
+            </Link>{' '}
+            to write a review.
+          </p>
+        ) : null}
       </section>
     </div>
   );

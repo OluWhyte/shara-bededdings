@@ -6,6 +6,8 @@
  * Tailwind v4 turns these variables into utilities:
  *   --color-sand-*   -> bg-sand-900, text-sand-500, border-sand-200, ...
  *   --color-accent-* -> bg-accent-400, text-accent-800, ...
+ *   --color-brand / brand-hover / brand-soft / brand-brown ->
+ *                       bg-brand, text-brand, border-brand, ...
  *   --color-page / canvas / surface / line / line-strong / ink / muted /
  *   subtle / faint / shell / accent / accent-hover -> bg-*, text-*, border-*
  *   --radius-*       -> rounded-chip, rounded-nav, rounded-control,
@@ -28,7 +30,7 @@
   --color-sand-900: oklch(21.6% 0.006 56.043);
   --color-sand-950: oklch(14.7% 0.004 49.25);
 
-  /* Brand accent palette (amber): admin badges, dark-surface CTAs, sale tags. */
+  /* UI accent palette (amber): warnings, rating stars, admin badges. */
   --color-accent-100: oklch(96.2% 0.059 95.617);
   --color-accent-200: oklch(92.4% 0.12 95.746);
   --color-accent-300: oklch(87.9% 0.169 91.605);
@@ -36,6 +38,13 @@
   --color-accent-500: oklch(76.9% 0.188 70.08);
   --color-accent-700: oklch(55.5% 0.163 48.998);
   --color-accent-800: oklch(47.3% 0.137 46.201);
+
+  /* Shara Beddings brand palette (sampled from the logo).
+   * Primary plum = roof/canopy; warm brown = wordmark; blush = background accent. */
+  --color-brand: #8b1c5e;
+  --color-brand-hover: #70154b;
+  --color-brand-soft: #f6e8ef;
+  --color-brand-brown: #5c2d1b;
 
   /* Semantic aliases for the roles used most often. */
   --color-page: oklch(98.5% 0.001 106.423); /* storefront background (sand-50) */
@@ -49,7 +58,7 @@
   --color-faint: oklch(70.9% 0.01 56.259); /* hints and timestamps (sand-400) */
   --color-label: oklch(37.4% 0.01 67.558); /* field labels (sand-700) */
   --color-shell: oklch(14.7% 0.004 49.25); /* admin dark chrome (sand-950) */
-  --color-accent: oklch(82.8% 0.189 84.429); /* brand accent (amber-400) */
+  --color-accent: oklch(82.8% 0.189 84.429); /* UI accent (amber-400) */
   --color-accent-hover: oklch(87.9% 0.169 91.605); /* accent hover (amber-300) */
 
   /* Feedback palettes (success = green, danger = red, info = sky, progress = indigo). */

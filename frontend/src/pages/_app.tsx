@@ -1,20 +1,45 @@
 import type { AppProps } from 'next/app';
 import Head from 'next/head';
-import Link from 'next/link';
 import { useRouter } from 'next/router';
 import '@/styles/globals.css';
+import Footer from '@/components/Footer';
 import Nav from '@/components/Nav';
+import SmartLink from '@/components/SmartLink';
 import WhatsAppFAB from '@/components/WhatsAppFAB';
 import { AuthProvider } from '@/lib/auth';
+import {
+  DEFAULT_LANDING_CONTENT,
+  LandingContentProvider,
+  useLandingContent
+} from '@/lib/landing';
 
 export default function App({ Component, pageProps }: AppProps) {
+  return (
+    <AuthProvider>
+      <LandingContentProvider>
+        <AppFrame Component={Component} pageProps={pageProps} />
+      </LandingContentProvider>
+    </AuthProvider>
+  );
+}
+
+function AppFrame({ Component, pageProps }: Pick<AppProps, 'Component' | 'pageProps'>) {
   const router = useRouter();
+  const { content } = useLandingContent();
   // `/admin/*` pages bring their own admin header and side navigation, so the
   // storefront Nav and footer are not wrapped around them.
   const isAdminRoute = router.pathname === '/admin' || router.pathname.startsWith('/admin/');
 
+  const heroIsImage = content.hero_media_type === 'image';
+  const heroImage = content.hero_image_url || DEFAULT_LANDING_CONTENT.hero_image_url;
+  const heroVideo = content.hero_video_url || DEFAULT_LANDING_CONTENT.hero_video_url;
+  const heroPoster =
+    content.hero_video_poster_url || DEFAULT_LANDING_CONTENT.hero_video_poster_url;
+  const showPrimaryCta = content.hero_primary_cta_label.trim() !== '';
+  const showSecondaryCta = content.hero_secondary_cta_label.trim() !== '';
+
   return (
-    <AuthProvider>
+    <>
       <Head>
         <title>Shara Beddings &amp; Interiors</title>
         <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -33,50 +58,66 @@ export default function App({ Component, pageProps }: AppProps) {
               aria-label="Hero"
               className="relative flex min-h-[52vh] items-center justify-center overflow-hidden bg-[#1a1a1a] sm:min-h-[60vh]"
             >
-              {/* Background video */}
-              <video
-                autoPlay
-                muted
-                loop
-                playsInline
-                disablePictureInPicture
-                aria-hidden
-                className="absolute inset-0 h-full w-full object-cover"
-                poster="https://res.cloudinary.com/dv0t9hk7/video/upload/so_0,w_1280,q_auto,f_jpg/v1797359010/3.jpg"
-              >
-                {/* Optimised WebM for modern browsers (smaller file) */}
-                <source
-                  src="https://res.cloudinary.com/dv0t9hk7/video/upload/q_auto,vc_auto,w_1280/v1797359010/3.mp4"
-                  type="video/mp4"
+              {heroIsImage ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={heroImage}
+                  alt={content.hero_image_alt}
+                  className="absolute inset-0 h-full w-full object-cover"
                 />
-              </video>
+              ) : (
+                <video
+                  autoPlay
+                  muted
+                  loop
+                  playsInline
+                  disablePictureInPicture
+                  aria-hidden
+                  className="absolute inset-0 h-full w-full object-cover"
+                  poster={heroPoster}
+                >
+                  <source src={heroVideo} type="video/mp4" />
+                </video>
+              )}
+              <div className="absolute inset-0 bg-black/30" aria-hidden />
 
-
-              {/* Content */}
+              {/* Content — every field is editable at /admin/landing */}
               <div className="relative z-10 mx-auto max-w-3xl px-6 py-16 text-center">
-                <p className="text-xs uppercase tracking-[0.25em] text-white/70">
-                  Bedding &amp; Interiors
-                </p>
-                <h1 className="mt-4 text-4xl font-semibold tracking-tight text-white sm:text-5xl lg:text-6xl">
-                  Sleep better,<br className="hidden sm:block" /> live beautifully.
-                </h1>
-                <p className="mx-auto mt-5 max-w-xl text-base text-white/70 sm:text-lg">
-                  Premium Egyptian cotton sheets, duvets, pillows and towels — crafted to last a lifetime.
-                </p>
-                <div className="mt-8 flex flex-col items-center gap-3 sm:flex-row sm:justify-center">
-                  <Link
-                    href="/#products"
-                    className="inline-flex items-center justify-center rounded-control bg-white px-6 py-3 text-sm font-semibold text-ink transition-colors hover:bg-sand-100"
-                  >
-                    Shop the collection
-                  </Link>
-                  <Link
-                    href="/size-guide"
-                    className="inline-flex items-center justify-center rounded-control border border-white/30 px-6 py-3 text-sm font-medium text-white transition-colors hover:bg-white/10"
-                  >
-                    Size guide
-                  </Link>
-                </div>
+                {content.hero_eyebrow.trim() && (
+                  <p className="text-xs uppercase tracking-[0.25em] text-white/70">
+                    {content.hero_eyebrow}
+                  </p>
+                )}
+                {content.hero_title.trim() && (
+                  <h1 className="mt-4 whitespace-pre-line text-4xl font-semibold tracking-tight text-white sm:text-5xl lg:text-6xl">
+                    {content.hero_title}
+                  </h1>
+                )}
+                {content.hero_description.trim() && (
+                  <p className="mx-auto mt-5 max-w-xl text-base text-white/70 sm:text-lg">
+                    {content.hero_description}
+                  </p>
+                )}
+                {(showPrimaryCta || showSecondaryCta) && (
+                  <div className="mt-8 flex flex-col items-center gap-3 sm:flex-row sm:justify-center">
+                    {showPrimaryCta && (
+                      <SmartLink
+                        href={content.hero_primary_cta_href}
+                        className="inline-flex items-center justify-center rounded-control bg-white px-6 py-3 text-sm font-semibold text-ink transition-colors hover:bg-sand-100"
+                      >
+                        {content.hero_primary_cta_label}
+                      </SmartLink>
+                    )}
+                    {showSecondaryCta && (
+                      <SmartLink
+                        href={content.hero_secondary_cta_href}
+                        className="inline-flex items-center justify-center rounded-control border border-white/30 px-6 py-3 text-sm font-medium text-white transition-colors hover:bg-white/10"
+                      >
+                        {content.hero_secondary_cta_label}
+                      </SmartLink>
+                    )}
+                  </div>
+                )}
               </div>
             </section>
           )}
@@ -84,19 +125,9 @@ export default function App({ Component, pageProps }: AppProps) {
             <Component {...pageProps} />
           </main>
           <WhatsAppFAB />
-          <footer className="border-t border-line px-4 py-6 text-center text-sm text-faint">
-            <div className="mb-2 flex justify-center gap-4">
-              <Link href="/size-guide" className="hover:text-label hover:underline">
-                Size guide
-              </Link>
-              <Link href="/care" className="hover:text-label hover:underline">
-                Care guide
-              </Link>
-            </div>
-            Shara Beddings &amp; Interiors
-          </footer>
+          <Footer />
         </div>
       )}
-    </AuthProvider>
+    </>
   );
 }

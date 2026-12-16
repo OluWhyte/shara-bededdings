@@ -3,6 +3,7 @@ import Head from 'next/head';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
 import Button from '@/components/ui/Button';
+import BrandLogo from '@/components/BrandLogo';
 import { useAuth } from '@/lib/auth';
 
 type Props = {
@@ -15,7 +16,9 @@ type Props = {
 const NAV_ITEMS = [
   { href: '/admin/dashboard', label: 'Overview' },
   { href: '/admin/products', label: 'Products' },
-  { href: '/admin/orders', label: 'Orders' }
+  { href: '/admin/orders', label: 'Orders' },
+  { href: '/admin/delivery', label: 'Delivery fee' },
+  { href: '/admin/landing', label: 'Landing page' }
 ];
 
 function navClass(active: boolean): string {
@@ -51,6 +54,25 @@ function NavIcon({ href }: { href: string }) {
         <path d="M21 8l-9-5-9 5 9 5 9-5z" />
         <path d="M3 8v8l9 5 9-5V8" />
         <path d="M12 13v8" />
+      </svg>
+    );
+  }
+  if (href === '/admin/delivery') {
+    return (
+      <svg {...common}>
+        <path d="M3 7h11v9H3z" />
+        <path d="M14 10h4l3 3v3h-7z" />
+        <circle cx="7" cy="18" r="2" />
+        <circle cx="17.5" cy="18" r="2" />
+      </svg>
+    );
+  }
+  if (href === '/admin/landing') {
+    return (
+      <svg {...common}>
+        <path d="M3 10.5 12 4l9 6.5" />
+        <path d="M5 9.5V20h14V9.5" />
+        <path d="M9 20v-6h6v6" />
       </svg>
     );
   }
@@ -99,9 +121,10 @@ export default function AdminLayout({ title, subtitle, actions, children }: Prop
               href="/admin/dashboard"
               className="flex shrink-0 items-center gap-2 whitespace-nowrap"
             >
-              <span className="text-base font-semibold tracking-tight">
-                Shara<span className="hidden text-sand-500 sm:inline"> Beddings</span>
+              <span className="rounded-control bg-white px-2 py-1.5">
+                <BrandLogo className="h-7 w-auto sm:h-8" alt="" />
               </span>
+              <span className="sr-only">Shara Beddings</span>
               <span className="rounded-chip bg-accent px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-shell">
                 Admin
               </span>

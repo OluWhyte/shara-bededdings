@@ -31,7 +31,7 @@ export default function CartPage() {
     setLoading(true);
     setError(null);
     try {
-      // The API's quote endpoint applies the same shipping/tax rules that
+      // The API's quote endpoint applies the same delivery-fee/tax rules that
       // create_order will use, so the cart never shows a total the server would
       // disagree with.
       const [nextItems, nextTotals] = await Promise.all([
@@ -103,8 +103,9 @@ export default function CartPage() {
     0
   );
 
-  const shipping = totals ? toNumber(totals.shipping) : 0;
-  const threshold = totals ? toNumber(totals.free_shipping_threshold) : 0;
+  const deliveryFee = totals ? toNumber(totals.delivery_fee) : 0;
+  const threshold = totals?.free_delivery_threshold ?? null;
+  const cartCurrency = totals?.currency ?? items[0]?.products?.currency ?? undefined;
 
   return (
     <div className="mx-auto max-w-3xl">
@@ -155,7 +156,9 @@ export default function CartPage() {
                     >
                       {product?.name ?? 'Unavailable product'}
                     </Link>
-                    <p className="text-sm text-subtle">{formatPrice(unitPrice)} each</p>
+                    <p className="text-sm text-subtle">
+                      {formatPrice(unitPrice, product?.currency)} each
+                    </p>
                   </div>
 
                   <div className="col-span-2 flex flex-wrap items-center gap-3 sm:contents">
@@ -182,7 +185,7 @@ export default function CartPage() {
                     </div>
 
                     <div className="ml-auto w-24 shrink-0 text-right font-semibold sm:ml-0">
-                      {formatPrice(unitPrice * item.quantity)}
+                      {formatPrice(unitPrice * item.quantity, product?.currency)}
                     </div>
 
                     <Button
@@ -202,18 +205,18 @@ export default function CartPage() {
           <Card className="mt-6 flex flex-wrap items-center justify-between gap-4 p-4">
             <div className="w-full min-w-0 space-y-1 text-sm sm:w-auto sm:min-w-[12rem]">
               <SummaryRow label="Subtotal">
-                {formatPrice(totals ? toNumber(totals.subtotal) : subtotal)}
+                {formatPrice(totals ? toNumber(totals.subtotal) : subtotal, cartCurrency)}
               </SummaryRow>
-              <SummaryRow label="Shipping">
-                {shipping === 0 ? 'Free' : formatPrice(shipping)}
+              <SummaryRow label="Delivery fee">
+                {deliveryFee === 0 ? 'Free' : formatPrice(deliveryFee, cartCurrency)}
               </SummaryRow>
-              <SummaryRow label="Tax">{formatPrice(totals?.tax)}</SummaryRow>
+              <SummaryRow label="Tax">{formatPrice(totals?.tax, cartCurrency)}</SummaryRow>
               <SummaryRow
                 label="Total"
                 emphasis
                 className="border-t border-line pt-1 text-base font-semibold"
               >
-                {formatPrice(totals?.total ?? subtotal)}
+                {formatPrice(totals?.total ?? subtotal, cartCurrency)}
               </SummaryRow>
             </div>
             <LinkButton
@@ -228,8 +231,10 @@ export default function CartPage() {
 
           <p className="mt-3 text-xs text-faint">
             Totals come from the API, which prices every line from the products table and applies
-            the database&apos;s shipping and tax rules. Prices sent by the browser are never trusted.
-            {threshold > 0 ? ` Shipping is free on orders over ${formatPrice(threshold)}.` : ''}
+            the database&apos;s delivery-fee and tax rules. Prices sent by the browser are never trusted.
+            {threshold !== null && threshold > 0
+              ? ` Free delivery on orders of ${formatPrice(threshold, cartCurrency)} or more.`
+              : ''}
           </p>
         </>
       )}

@@ -1,6 +1,6 @@
 # Shara Beddings and Interiors
 
-## 📦 Project Overview
+## Project Overview
 
 The repository lives at `/Users/mac/Documents/Shara Beddings`. The path contains a
 space, so quote it in shell commands:
@@ -13,17 +13,17 @@ This is the only copy. `~/.cline/data/workspaces/chat/shara-bededdings` is a
 symlink to it, kept so older scripts and open editor tabs still resolve; nothing
 should be checked out or edited through that alias.
 
-## 🏗️ Architecture Overview
+## Architecture Overview
 
 ```
 Shara Beddings and Interiors
-├── 📦 Custom Backend API (Node.js + Express)
-├── 🗄️ Supabase Database (PostgreSQL)
-├── 🌐 Frontend (Next.js on Vercel)
-└── 🚀 Deployment (Vercel)
+├── Custom Backend API (Node.js + Express)
+├── Supabase Database (PostgreSQL)
+├── Frontend (Next.js on Vercel)
+└── Deployment (Vercel)
 ```
 
-## 📁 Project Structure
+## Project Structure
 
 ```
 /shara-bededdings/
@@ -51,20 +51,23 @@ Shara Beddings and Interiors
                           # admin, login, size-guide, care
 ```
 
-## 🗄️ Supabase Database Schema
+## Supabase Database Schema
 
-**Tables Created (10 tables):**
+**Tables Created (13 tables):**
 
 1. **profiles** - Extends `auth.users` with user data (name, phone, address, preferences)
 2. **categories** - Product categories (Sheet Sets, Duvets, Pillows, Towels, etc.)
-3. **products** - Main product catalog with bedding specifications (size, material, thread count, colors)
-4. **product_images** - Product image gallery with primary/secondary flags
-5. **cart_items** - Shopping cart (user-based and session-based)
-6. **orders** - Order records with payment status, shipping addresses
-7. **order_items** - Individual items within each order
-8. **size_guide** - Size specifications by category and dimension
-9. **material_info** - Care instructions by material type
-10. **reviews** - Product reviews and testimonials
+3. **products** - Main product catalog with bedding specifications (size, material, thread count, colors) and colour swatches tagged to photos
+4. **product_sections** - Curated homepage placements (`best_of_sale`, `new_trending`, `shop_the_look`)
+5. **product_images** - Product image gallery with primary/secondary flags
+6. **cart_items** - Shopping cart (user-based and session-based)
+7. **orders** - Order records with payment status, delivery address and the delivery fee charged
+8. **order_items** - Individual items within each order
+9. **size_guide** - Size specifications by category and dimension
+10. **material_info** - Care instructions by material type
+11. **reviews** - Product reviews and testimonials
+12. **landing_page_content** - Storefront landing page copy and media
+13. **store_settings** - Singleton delivery fee and free-delivery threshold per currency (`NGN`/`USD`), editable at `/admin/delivery`
 
 **Key Features:**
 - RLS enforced on every table (see `supabase/policies.sql`)
@@ -73,9 +76,9 @@ Shara Beddings and Interiors
 - Review system whose "verified purchase" badge is derived from delivered orders
 - Atomic order creation via `public.create_order()`: pricing, stock check and
   decrement, order/item writes and cart clear in one transaction
-- JSON columns for flexible options (selected_options)
+- JSON columns for flexible options (selected_options, colour variants)
 
-## 🔐 Security Model
+## Security Model
 
 The API holds **no secrets and no privileged database key**. Each request builds
 a Supabase client carrying the caller's own JWT, so PostgREST executes it as
@@ -103,34 +106,45 @@ totals/status/payment_status, and only `authenticated` may execute it.
   every review write, so a customer cannot award themselves the badge.
 - Orders cannot be forged: `INSERT` on `orders`/`order_items` is revoked from
   `anon` and `authenticated`, and `create_order()` prices every line from the
-  `products` table, applies the database's own shipping/tax rules, locks and
-  decrements stock, and clears the cart in one transaction. Tax and shipping are
-  never read from the request body.
+  `products` table, applies the database's own delivery/tax rules, locks and
+  decrements stock, and clears the cart in one transaction. Tax and the delivery
+  fee are never read from the request body, and each order keeps the fee that
+  applied when it was placed.
 
-## 🔧 Custom Backend API (server.js)
+## Custom Backend API (server.js)
 
-**25 API Endpoints.** 🔓 = public, 🔑 = signed-in user, 🛡️ = admin.
+**31 API Endpoints.** The Access column shows `public`, `signed-in` or `admin`.
 
 | Endpoint | Auth | Description |
 |----------|------|-------------|
-| `GET /api/health` | 🔓 | Health check |
-| `GET /api/categories` | 🔓 | List product categories |
-| `GET /api/products` | 🔓 | Active products; filters: `category` (slug or id), `search`, `featured`, `limit` |
-| `GET /api/products/:slug` | 🔓 | Product detail with images |
-| `GET /api/products/:productId/reviews` | 🔓 | Product reviews |
-| `GET /api/size-guide` | 🔓 | Size specifications |
-| `GET /api/material-info` | 🔓 | Care instructions by material |
-| `GET /api/me` | 🔑 | Current user + role + profile |
-| `PUT /api/me` | 🔑 | Update own `full_name` / `phone` |
-| `GET /api/cart` | 🔑 | Own cart |
-| `GET /api/cart/totals` | 🔑 | Shipping/tax quote for the cart (same rules `create_order` uses) |
-| `POST /api/cart` | 🔑 | Add item (merges per user + product) |
-| `PATCH /api/cart/:item_id` | 🔑 | Set quantity |
-| `DELETE /api/cart/:item_id` | 🔑 | Remove item |
-| `POST /api/orders` | 🔑 | Create order atomically via `create_order` (server prices, stock, totals) |
-| `GET /api/orders` | 🔑 | Own order history |
-| `GET /api/orders/:userId` | 🔑 | Own orders (admin: anyone's) |
-| `POST /api/reviews` | 🔑 | Submit a review |
+| `GET /api/health` | `public` | Health check |
+| `GET /api/categories` | `public` | List product categories |
+| `GET /api/products` | `public` | Paginated catalogue; filters: `category` (slug/id, repeatable), `section`, `search`, `min_price`, `max_price`, `material`, `size`, `color`, `pattern`, `brand`, `in_stock`, `on_sale`, `show_on_homepage`, `featured`, `sort`, `page`, `limit` |
+| `GET /api/products/:slug` | `public` | Product detail with images |
+| `GET /api/products/:productId/reviews` | `public` | Product reviews |
+| `GET /api/size-guide` | `public` | Size specifications |
+| `GET /api/material-info` | `public` | Care instructions by material |
+| `GET /api/landing-content` | `public` | Editable landing page copy and media |
+| `GET /api/delivery-settings` | `public` | Current per-currency delivery fee and free-delivery threshold |
+| `GET /api/me` | `signed-in` | Current user + role + profile |
+| `PUT /api/me` | `signed-in` | Update own `full_name` / `phone` |
+| `GET /api/cart` | `signed-in` | Own cart |
+| `GET /api/cart/totals` | `signed-in` | Delivery/tax quote for the cart (same rules `create_order` uses) |
+| `POST /api/cart` | `signed-in` | Add item (merges per user + product) |
+| `PATCH /api/cart/:item_id` | `signed-in` | Set quantity |
+| `DELETE /api/cart/:item_id` | `signed-in` | Remove item |
+| `POST /api/orders` | `signed-in` | Create order atomically via `create_order` (server prices, stock, totals) |
+| `GET /api/orders` | `signed-in` | Own order history |
+| `GET /api/orders/:userId` | `signed-in` | Own orders (admin: anyone's) |
+| `POST /api/reviews` | `signed-in` | Submit a review |
+
+`GET /api/products` returns `{ items, total, page, page_size, total_pages, facets }`.
+`facets` lists the available filter values plus the price range, stock count and
+sale count for the current category/search scope. `sort` accepts `newest`,
+`price-asc`, `price-desc` or `name`; `limit` defaults to 12 and is capped at 100.
+The `/products` and `/category/[slug]` storefront pages share one explorer and
+keep these filters in the URL, so links are shareable and filters carry across
+category navigation.
 
 **Admin endpoints** (see `AdminPanel.md`):
 
@@ -143,48 +157,97 @@ totals/status/payment_status, and only `authenticated` may execute it.
 | `GET /api/admin/orders` | All orders with items + product details |
 | `PUT /api/admin/orders/:id/status` | Update `status` / `payment_status` |
 | `DELETE /api/admin/products/:id/images/:imageId` | Remove a gallery photo (row + Storage object) |
+| `GET /api/admin/landing-content` | Landing page copy/media for the admin editor |
+| `PUT /api/admin/landing-content` | Partial update of landing copy + hero/banner/video images |
+| `GET /api/admin/delivery-settings` | Delivery fee and free-delivery threshold per currency |
+| `PUT /api/admin/delivery-settings` | Partial update of delivery settings (blank threshold clears free delivery) |
 
 `POST`/`PUT /api/admin/products` accept multipart uploads: `image` (one hero
 photo, ≤ 4 MB, becomes `products.image_url`) and `images` (up to six gallery
 photos). Both are written to `product_images`, so the gallery table is populated
-and the product page shows the full set.
+and the product page shows the full set. Products also accept a `color_variants`
+JSON field: up to eight `{ name, hex, image_url }` swatches, optionally tagged to
+the hero, a gallery row or a photo uploaded in the same request. The storefront
+shows the swatches on product cards (including the landing page) and swaps the
+displayed photo when a shopper clicks a colour.
 
-> 🛡️ Every `/api/admin/*` route requires a Bearer token for an admin user
+> `admin` Every `/api/admin/*` route requires a Bearer token for an admin user
 > (`401` without a token, `403` for non-admins). RLS enforces the same rule
 > again at the database level.
 
 **Core Functionality:**
 - Product catalog with category filtering and search
+- Product colour palettes: clicking a swatch swaps the card/detail photo to its tagged image
 - Shopping cart (persistent via Supabase)
 - Atomic checkout with stock decrement and order history
 - Payment status tracking (no payment provider wired yet — orders start as
   `pending`, admin updates them)
 - Review system with server-derived verified-purchase badge
 - Size guides and material care info
+- Admin-editable landing page (hero video/image + copy, banner, headings, video CTA)
+- Admin-editable delivery fee and optional free-delivery threshold per currency (`/admin/delivery`)
 
-## 🌐 Frontend (Next.js)
+## Frontend (Next.js)
 
 `frontend/` is a Next.js 16 **Pages Router** app with TypeScript and Tailwind v4.
 
 | File | Purpose |
 |---|---|
-| `src/pages/_app.tsx` | Shell: `<AuthProvider>`, `Nav`, global stylesheet, footer links |
-| `src/pages/index.tsx` | Shop: hero, search, category chips, product grid (public API) |
-| `src/pages/product/[slug].tsx` | Detail: gallery, attributes, stock, reviews + review form, add-to-cart |
+| `src/pages/_app.tsx` | Shell: `<AuthProvider>`, landing content provider, editable hero, `Nav`, shared footer, WhatsApp CTA |
+| `src/pages/index.tsx` | Shop: search, category chips, editable banner/video/headings, product grid (public API) |
+| `src/pages/product/[slug].tsx` | Detail: gallery, attributes, colour swatches, stock, reviews + review form, add-to-cart |
+| `src/components/ProductCard.tsx` | Product card with clickable colour swatches that swap the displayed photo |
+| `src/components/BrandLogo.tsx` | Shared brand logo image used in the Nav, footer and admin chrome |
+| `src/components/Footer.tsx` | Storefront footer: shop/help links, address, call and WhatsApp links |
+| `src/lib/store.ts` | Shared storefront location and call/WhatsApp contact config |
+| `src/components/ProductColorSwatches.tsx` | Shared colour palette buttons for cards and product detail |
+| `src/lib/productColors.ts` | Colour-variant normalisation and name→swatch fallback colours |
 | `src/pages/cart.tsx` | Cart: quantity changes, remove, server totals, link to checkout |
 | `src/pages/checkout.tsx` | Delivery form → `POST /api/orders` → redirect to order history |
 | `src/pages/orders.tsx` | Order history with status, line items, totals and address |
 | `src/pages/admin/login.tsx` | Dedicated admin sign-in (`/admin/login`); rejects non-admin accounts |
 | `src/pages/admin/dashboard.tsx` | Admin overview (`/admin/dashboard`): stats, recent orders, low stock, quick actions |
-| `src/pages/admin/products.tsx` | Admin products (`/admin/products`): product CRUD + gallery upload/delete |
+| `src/pages/admin/products.tsx` | Admin products (`/admin/products`): product CRUD, gallery upload/delete, colour swatches tagged to photos |
 | `src/pages/admin/orders.tsx` | Admin orders (`/admin/orders`): order + payment status updates |
+| `src/pages/admin/landing.tsx` | Admin landing editor (`/admin/landing`): hero, banner, headings, video CTA + image uploads |
+| `src/pages/admin/delivery.tsx` | Admin delivery settings (`/admin/delivery`): fee and free-delivery threshold per currency |
 | `src/components/admin/AdminLayout.tsx` | Admin shell: separate admin header (dark) + side navigation; guards `/admin/*` |
 | `src/pages/size-guide.tsx` | Size guide tables by category (`GET /api/size-guide`) |
 | `src/pages/care.tsx` | Material care cards (`GET /api/material-info`) |
 | `src/pages/login.tsx` | Sign in / sign up via Supabase Auth |
+| `src/pages/account.tsx` | My account: update profile form, cart and order links, sign out |
+| `src/styles/globals.css` | Tailwind v4 design tokens: neutral/feedback palettes, brand palette, shapes |
 | `src/lib/api.ts` | Typed `fetch` wrapper (`apiFetch`, `ApiError`, `formatPrice`, cart update event) |
 | `src/lib/supabase.ts` | Browser Supabase client (publishable key + auth only) |
 | `src/lib/auth.tsx` | `useAuth()`: session, role, `signIn`/`signUp`/`signOut`, `authedFetch` |
+| `src/lib/landing.tsx` | Landing content defaults/types, `mergeLandingContent()`, shared storefront provider |
+
+### Brand colours
+
+The Shara Beddings logo palette is defined once in `frontend/src/styles/globals.css`
+and exposed as Tailwind tokens, so new UI should use these utilities instead of raw
+hex values:
+
+| Token | Hex | Logo source | Example utilities |
+|---|---|---|---|
+| `brand` | `#8B1C5E` | Deep plum roof/canopy | `bg-brand`, `text-brand`, `border-brand` |
+| `brand-hover` | `#70154B` | Darker plum for hover/pressed states | `hover:bg-brand-hover` |
+| `brand-soft` | `#F6E8EF` | Blush background accent | `bg-brand-soft` |
+| `brand-brown` | `#5C2D1B` | Warm brown “Shara” wordmark | `text-brand-brown` |
+
+The storefront brand panel, discount labels and sale badges use `brand`. Success,
+warning and danger colours remain semantic status colours (for example “Added to
+cart” and stock/order alerts).
+
+The logo asset lives at `frontend/public/images/shara-logo.png` and is rendered
+through `src/components/BrandLogo.tsx` in the storefront header/footer and admin
+header/sign-in.
+
+Storefront contact details are centralised in `src/lib/store.ts`: the Osun State
+location and the sales line `+234 902 137 6882` used for both calls and WhatsApp.
+Override the contact values with `NEXT_PUBLIC_CONTACT_PHONE`,
+`NEXT_PUBLIC_WHATSAPP_NUMBER` and `NEXT_PUBLIC_CONTACT_EMAIL` (see
+`frontend/env.example`).
 
 Two things are deliberate:
 
@@ -201,7 +264,7 @@ indexable by search engines yet.
 **Still to build:** payment provider integration (Stripe or similar), SSR/ISR for
 SEO, and email notifications.
 
-## 🚀 Deployment on Vercel
+## Deployment on Vercel
 
 The repo deploys as **two separate Vercel projects** that share one GitHub repo.
 This is the normal layout for an API + Next.js pair and needs nothing beyond a
@@ -314,7 +377,7 @@ Is that enough for a real bedding shop?
   hit `/api/categories` from an uptime monitor every few hours (that endpoint
   does query the database, unlike `/api/health`), or move to Supabase Pro.
 
-## 📦 Installation & Setup
+## Installation & Setup
 
 ### Backend
 ```bash
@@ -375,11 +438,14 @@ Running the two in separate terminals works the same way; in that case
 NEXT_PUBLIC_API_URL=http://localhost:3001
 NEXT_PUBLIC_SUPABASE_URL=https://<ref>.supabase.co
 NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_...
-NEXT_PUBLIC_CURRENCY=USD
+NEXT_PUBLIC_CURRENCY=NGN
 ```
 
 Only `NEXT_PUBLIC_*` variables reach the browser, and all four are safe to expose:
-the publishable key grants nothing beyond the `anon` role.
+the publishable key grants nothing beyond the `anon` role. `NEXT_PUBLIC_CURRENCY`
+is only a fallback for legacy rows and defaults to `NGN`. Each product stores its
+own `currency` (`NGN` or `USD`) in the database, so admins pick the currency per
+product and prices always show in that currency with two decimal places.
 
 **Sample catalogue rows.** The storefront shows an empty state until products
 exist. For local work you can load four placeholder products (all `sku` values
@@ -426,30 +492,30 @@ All three need the root `.env` (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`) and
    `dlnnvvnotebhcnhsnqxh`)
 2. Apply, in order:
    - `supabase/schema.sql` — tables, indexes, triggers, storage bucket, plus
-     `order_shipping`/`order_totals`/`create_order`, the review trigger and the
-     nullable `order_items.product_id`
+     `order_delivery_fee`/`order_totals`/`create_order`, `store_settings`, the
+     review trigger and the nullable `order_items.product_id`
    - `supabase/seed.sql` — 7 categories, size guide, material care
    - `supabase/policies.sql` — **RLS, revokes and function grants; do not skip this**
 3. Get the publishable key from Project Settings → API Keys
 4. Promote your own account to admin (`app_metadata.role = "admin"`) — see
    [SUPABASE_SETUP.md](./SUPABASE_SETUP.md#creating-an-admin)
 
-## 🎯 Features Ready for Shara Beddings
+## Features Ready for Shara Beddings
 
-✅ Product catalog with category filtering and search  
-✅ Shopping cart with persistent storage and server-side totals  
-✅ Atomic checkout with stock checks and decrement  
-✅ Order history for customers, order management for admins (`/admin/dashboard`)  
-✅ Admin UI for products, gallery photos and order statuses  
-✅ Size guide and material care pages  
-✅ Product reviews with server-derived verified-purchase badge  
-✅ Category-based product organization  
-✅ Full API for frontend consumption  
-✅ Unit tests for API helpers and SQL invariants (`npm test`)  
-✅ Vercel-ready deployment configuration  
-✅ Supabase database schema complete  
+Product catalog with category filtering and search  
+Shopping cart with persistent storage and server-side totals  
+Atomic checkout with stock checks and decrement  
+Order history for customers, order management for admins (`/admin/dashboard`)  
+Admin UI for products, gallery photos, homepage placements/visibility, order statuses, delivery fees and the landing page  
+Size guide and material care pages  
+Product reviews with server-derived verified-purchase badge  
+Category-based product organization  
+Full API for frontend consumption  
+Unit tests for API helpers and SQL invariants (`npm test`)  
+Vercel-ready deployment configuration  
+Supabase database schema complete  
 
-## 🛠️ Next Steps
+## Next Steps
 
 1. **Integrate a payment provider** (Stripe Checkout + webhook updating
    `payment_status`, or a local provider). Orders currently start as `pending`.
@@ -462,7 +528,7 @@ All three need the root `.env` (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`) and
    provider.
 5. **Launch and iterate** based on customer feedback.
 
-## 📌 Remaining Known Issues
+## Remaining Known Issues
 
 - No payment provider is integrated yet. Orders are recorded with
   `payment_status = 'pending'` and the shop updates them from `/admin/dashboard`.
@@ -477,7 +543,7 @@ All three need the root `.env` (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`) and
 - `supabase/config.toml` keeps email confirmation off for the dev project; turn
   it on before real customers sign up.
 
-## 📞 Support
+## Support
 
 This project is structured as an API-first solution:
 - Backend API handles all business logic
@@ -485,4 +551,4 @@ This project is structured as an API-first solution:
 - Frontend consumes the API
 - All components are modular and replaceable
 
-Built with ❤️ for Shara Beddings and Interiors
+Built for Shara Beddings and Interiors

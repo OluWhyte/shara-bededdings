@@ -34,17 +34,30 @@ create table if not exists public.products (
   thread_count int,
   size text not null,
   color text not null,
+  color_variants jsonb not null default '[]'::jsonb,
   pattern text,
   price decimal(10, 2) not null,
+  currency text not null default 'NGN' check (currency in ('NGN', 'USD')),
   compare_at_price decimal(10, 2),
   stock_quantity int not null default 0,
   low_stock_threshold int not null default 5,
   is_active boolean not null default true,
   is_featured boolean not null default false,
+  show_on_homepage boolean not null default true,
   care_instructions text,
   image_url text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
+);
+
+-- Curated homepage carousel placements. A product can belong to more than one
+-- section; "New arrivals" and the main product grid are automatic instead.
+create table if not exists public.product_sections (
+  product_id uuid not null references public.products(id) on delete cascade,
+  section text not null check (section in ('best_of_sale', 'new_trending', 'shop_the_look')),
+  sort_order int not null default 0,
+  created_at timestamptz not null default now(),
+  primary key (product_id, section)
 );
 
 -- Product images/gallery
@@ -78,11 +91,12 @@ create table if not exists public.orders (
   phone text,
   status text not null default 'pending' check (status in ('pending','processing','shipped','delivered','cancelled')),
   payment_status text not null default 'pending' check (payment_status in ('pending','paid','failed','refunded')),
+  currency text not null default 'NGN' check (currency in ('NGN', 'USD')),
   subtotal decimal(10, 2) not null,
   tax decimal(10, 2) not null default 0,
-  shipping decimal(10, 2) not null default 0,
+  delivery_fee decimal(10, 2) not null default 0,
   total decimal(10, 2) not null,
-  shipping_address jsonb not null,
+  delivery_address jsonb not null,
   billing_address jsonb not null,
   payment_method text,
   stripe_payment_id text,
@@ -139,6 +153,59 @@ create table if not exists public.reviews (
   created_at timestamptz not null default now()
 );
 
+-- Landing page content: one singleton row (id = 1) holding the editable copy
+-- and media for the storefront home page. Publicly readable; admin-only writes
+-- (see policies.sql).
+create table if not exists public.landing_page_content (
+  id smallint primary key default 1 check (id = 1),
+  hero_media_type text not null default 'video' check (hero_media_type in ('video', 'image')),
+  hero_eyebrow text not null default 'Bedding & Interiors',
+  hero_title text not null default E'Sleep better,\nlive beautifully.',
+  hero_description text not null default 'Premium Egyptian cotton sheets, duvets, pillows and towels — crafted to last a lifetime.',
+  hero_primary_cta_label text not null default 'Shop the collection',
+  hero_primary_cta_href text not null default '/#products',
+  hero_secondary_cta_label text not null default 'Size guide',
+  hero_secondary_cta_href text not null default '/size-guide',
+  hero_video_url text not null default 'https://res.cloudinary.com/dv0t9hk7/video/upload/q_auto,vc_auto,w_1280/v1797359010/3.mp4',
+  hero_video_poster_url text not null default 'https://res.cloudinary.com/dv0t9hk7/video/upload/so_0,w_1280,q_auto,f_jpg/v1797359010/3.jpg',
+  hero_image_url text not null default 'https://images.unsplash.com/photo-1631049307264-da0ec9d70304?w=1600&h=900&fit=crop',
+  hero_image_alt text not null default 'Shara Beddings hero',
+  featured_heading text not null default 'Best of Sale',
+  banner_image_url text not null default 'https://images.unsplash.com/photo-1631049307264-da0ec9d70304?w=1600&h=500&fit=crop',
+  banner_image_alt text not null default 'Shara Beddings lifestyle',
+  banner_eyebrow text not null default 'Bedding & interiors',
+  banner_title text not null default 'Everything you need for a better night''s sleep.',
+  banner_description text not null default 'Egyptian cotton sheet sets, duvets, pillows and towels — made to be washed and used for years.',
+  category_heading text not null default 'Shop by Category',
+  video_heading text not null default E'Wrap yourself in\nsomething beautiful.',
+  video_description text not null default 'Discover our latest arrivals — from cloud-soft duvets to spa-quality towels.',
+  video_cta_label text not null default 'Shop now',
+  video_cta_href text not null default '/#products',
+  video_url text not null default 'https://res.cloudinary.com/dv0t9hk7/video/upload/q_auto,vc_auto,w_1280/v1797359016/1.mp4',
+  video_poster_url text not null default 'https://res.cloudinary.com/dv0t9hk7/video/upload/so_0,w_1280,q_auto,f_jpg/v1797359016/1.jpg',
+  updated_at timestamptz not null default now()
+);
+
+insert into public.landing_page_content (id) values (1)
+on conflict (id) do nothing;
+
+-- Store-wide delivery settings: one singleton row (id = 1). A fee is kept per
+-- currency because an order is always charged in the currency of its products.
+-- The fee is public so the cart and checkout can quote it; only admins can write.
+create table if not exists public.store_settings (
+  id smallint primary key default 1 check (id = 1),
+  ngn_delivery_fee decimal(10, 2) not null default 0 check (ngn_delivery_fee >= 0),
+  ngn_free_delivery_threshold decimal(10, 2)
+    check (ngn_free_delivery_threshold is null or ngn_free_delivery_threshold > 0),
+  usd_delivery_fee decimal(10, 2) not null default 9.99 check (usd_delivery_fee >= 0),
+  usd_free_delivery_threshold decimal(10, 2) default 150
+    check (usd_free_delivery_threshold is null or usd_free_delivery_threshold > 0),
+  updated_at timestamptz not null default now()
+);
+
+insert into public.store_settings (id) values (1)
+on conflict (id) do nothing;
+
 -- ============================================================
 -- Idempotent upgrades (safe to re-run on an existing database)
 -- ============================================================
@@ -146,6 +213,76 @@ create table if not exists public.reviews (
 -- Primary image for the product card (single-image convenience column).
 -- Full galleries still live in public.product_images.
 alter table public.products add column if not exists image_url text;
+
+-- Available colour swatches, each optionally tagged to a product photo:
+-- [{"name":"White","hex":"#ffffff","image_url":"..."}]. Kept as JSONB because
+-- the list is always read/written with its product and never queried alone.
+alter table public.products add column if not exists color_variants jsonb not null default '[]'::jsonb;
+
+-- Homepage visibility is separate from is_active: hiding a product from the
+-- homepage keeps it active in categories, search-independent product pages and
+-- the admin list.
+alter table public.products add column if not exists show_on_homepage boolean not null default true;
+
+-- Every product carries its own currency so admins can price items in Naira or
+-- US Dollars. Existing rows are Naira. The API validates the same two codes
+-- before writing; the database constraint is the final guard.
+alter table public.products add column if not exists currency text not null default 'NGN';
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'products_currency_check'
+      and conrelid = 'public.products'::regclass
+  ) then
+    alter table public.products
+      add constraint products_currency_check check (currency in ('NGN', 'USD'));
+  end if;
+end $$;
+
+-- Rename the legacy fee and address columns on existing databases so every
+-- layer uses delivery naming. Fresh installs already have the new names above.
+do $$
+begin
+  if exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'orders' and column_name = 'shipping'
+  ) and not exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'orders' and column_name = 'delivery_fee'
+  ) then
+    alter table public.orders rename column shipping to delivery_fee;
+  end if;
+
+  if exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'orders' and column_name = 'shipping_address'
+  ) and not exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'orders' and column_name = 'delivery_address'
+  ) then
+    alter table public.orders rename column shipping_address to delivery_address;
+  end if;
+end $$;
+
+alter table public.orders add column if not exists delivery_fee decimal(10, 2) not null default 0;
+alter table public.orders add column if not exists delivery_address jsonb;
+
+-- An order is always in one currency. It is copied from the products at
+-- checkout so historical order totals keep the currency they were charged in
+-- even if an admin later changes a product's currency.
+alter table public.orders add column if not exists currency text not null default 'NGN';
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'orders_currency_check'
+      and conrelid = 'public.orders'::regclass
+  ) then
+    alter table public.orders
+      add constraint orders_currency_check check (currency in ('NGN', 'USD'));
+  end if;
+end $$;
 
 -- Auto-maintain updated_at instead of relying on the client.
 create or replace function public.set_updated_at()
@@ -172,6 +309,14 @@ create trigger trg_cart_items_updated_at before update on public.cart_items
 
 drop trigger if exists trg_orders_updated_at on public.orders;
 create trigger trg_orders_updated_at before update on public.orders
+  for each row execute function public.set_updated_at();
+
+drop trigger if exists trg_landing_page_content_updated_at on public.landing_page_content;
+create trigger trg_landing_page_content_updated_at before update on public.landing_page_content
+  for each row execute function public.set_updated_at();
+
+drop trigger if exists trg_store_settings_updated_at on public.store_settings;
+create trigger trg_store_settings_updated_at before update on public.store_settings
   for each row execute function public.set_updated_at();
 
 -- Every signup gets a profile row. public.profiles extends auth.users, and both
@@ -219,6 +364,7 @@ on conflict (id) do nothing;
 -- Indexes for the filters the API actually uses.
 create index if not exists idx_products_category on public.products (category_id);
 create index if not exists idx_products_active_created on public.products (is_active, created_at desc);
+create index if not exists idx_product_sections_section on public.product_sections (section);
 create index if not exists idx_product_images_product on public.product_images (product_id);
 create index if not exists idx_orders_user on public.orders (user_id);
 create index if not exists idx_orders_created on public.orders (created_at desc);
@@ -247,33 +393,66 @@ create unique index if not exists idx_cart_items_user_product
   on public.cart_items (user_id, product_id)
   where user_id is not null;
 
--- Shipping is a flat fee, waived above the threshold. This is the one place to
--- change it: the quote endpoint and create_order both read it.
-create or replace function public.order_shipping(p_subtotal numeric)
+-- Replace older fee functions and the order RPC. PostgreSQL cannot rename an
+-- input parameter in place, and the old one-argument quote would clash with the
+-- currency-aware version below. policies.sql re-applies the execute grants.
+drop function if exists public.create_order(jsonb, jsonb, jsonb, text, text, text, text);
+drop function if exists public.order_totals(numeric);
+drop function if exists public.order_shipping(numeric);
+
+-- The delivery fee is a flat fee per currency, waived once the subtotal reaches
+-- that currency's optional threshold. It is editable at /admin/delivery and
+-- stored in public.store_settings, so this is the only place the fee is quoted.
+create or replace function public.order_delivery_fee(
+  p_subtotal numeric,
+  p_currency text default 'NGN'
+)
 returns numeric
 language sql
-immutable
+stable
 as $$
   select case
-    when coalesce(p_subtotal, 0) >= 150 then 0::numeric
-    else 9.99::numeric
+    when lower(coalesce(nullif(trim(p_currency), ''), 'NGN')) = 'usd' then
+      case
+        when s.usd_free_delivery_threshold is not null
+          and coalesce(p_subtotal, 0) >= s.usd_free_delivery_threshold then 0::numeric
+        else coalesce(s.usd_delivery_fee, 0)
+      end
+    else
+      case
+        when s.ngn_free_delivery_threshold is not null
+          and coalesce(p_subtotal, 0) >= s.ngn_free_delivery_threshold then 0::numeric
+        else coalesce(s.ngn_delivery_fee, 0)
+      end
   end
+  from (select 1) as _
+  left join public.store_settings s on s.id = 1
 $$;
 
 -- Single source of truth for order totals. Tax is 0 until a tax rule exists.
 -- Consumers never pass totals in; they always come from here.
-create or replace function public.order_totals(p_subtotal numeric)
+create or replace function public.order_totals(
+  p_subtotal numeric,
+  p_currency text default 'NGN'
+)
 returns jsonb
 language sql
-immutable
+stable
 as $$
   select jsonb_build_object(
     'subtotal', round(coalesce(p_subtotal, 0), 2),
     'tax', 0,
-    'shipping', public.order_shipping(p_subtotal),
-    'total', round(coalesce(p_subtotal, 0) + public.order_shipping(p_subtotal), 2),
-    'free_shipping_threshold', 150
+    'delivery_fee', public.order_delivery_fee(p_subtotal, p_currency),
+    'total', round(coalesce(p_subtotal, 0) + public.order_delivery_fee(p_subtotal, p_currency), 2),
+    'free_delivery_threshold',
+    case
+      when lower(coalesce(nullif(trim(p_currency), ''), 'NGN')) = 'usd'
+        then s.usd_free_delivery_threshold
+      else s.ngn_free_delivery_threshold
+    end
   )
+  from (select 1) as _
+  left join public.store_settings s on s.id = 1
 $$;
 
 -- Creates an order, its line items, decrements stock and clears the caller's
@@ -283,7 +462,7 @@ $$;
 -- ignores any client-supplied totals, status or payment_status.
 create or replace function public.create_order(
   p_items jsonb,
-  p_shipping_address jsonb,
+  p_delivery_address jsonb,
   p_billing_address jsonb default null,
   p_email text default null,
   p_phone text default null,
@@ -301,6 +480,8 @@ declare
   v_item jsonb;
   v_product public.products%rowtype;
   v_quantity int;
+  v_currency text;
+  v_product_currency text;
   v_subtotal numeric := 0;
   v_totals jsonb;
   v_lines jsonb := '[]'::jsonb;
@@ -310,8 +491,8 @@ begin
     raise exception 'A valid access token is required' using errcode = 'P0001';
   end if;
 
-  if p_shipping_address is null or jsonb_typeof(p_shipping_address) <> 'object' then
-    raise exception 'shipping_address is required' using errcode = 'P0001';
+  if p_delivery_address is null or jsonb_typeof(p_delivery_address) <> 'object' then
+    raise exception 'delivery_address is required' using errcode = 'P0001';
   end if;
 
   if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
@@ -357,6 +538,16 @@ begin
       raise exception 'Only % of % left in stock', v_product.stock_quantity, v_product.name using errcode = 'P0001';
     end if;
 
+    -- An order has one currency. Mixing Naira and Dollar lines would make the
+    -- numeric subtotal meaningless, so reject it inside the transaction even if
+    -- a product's currency changed while it sat in someone's cart.
+    v_product_currency := coalesce(nullif(trim(v_product.currency), ''), 'NGN');
+    if v_currency is null then
+      v_currency := v_product_currency;
+    elsif v_currency <> v_product_currency then
+      raise exception 'All items in one order must use the same currency' using errcode = 'P0001';
+    end if;
+
     v_subtotal := v_subtotal + (v_product.price * v_quantity);
     v_lines := v_lines || jsonb_build_object(
       'product_id', v_product.id,
@@ -374,24 +565,25 @@ begin
      where id = v_product.id;
   end loop;
 
-  v_totals := public.order_totals(v_subtotal);
+  v_totals := public.order_totals(v_subtotal, v_currency);
 
   insert into public.orders (
-    user_id, email, phone, status, payment_status,
-    subtotal, tax, shipping, total,
-    shipping_address, billing_address, payment_method, notes
+    user_id, email, phone, status, payment_status, currency,
+    subtotal, tax, delivery_fee, total,
+    delivery_address, billing_address, payment_method, notes
   ) values (
     v_user_id,
     v_email,
     nullif(trim(p_phone), ''),
     'pending',
     'pending',
+    coalesce(v_currency, 'NGN'),
     (v_totals ->> 'subtotal')::numeric,
     (v_totals ->> 'tax')::numeric,
-    (v_totals ->> 'shipping')::numeric,
+    (v_totals ->> 'delivery_fee')::numeric,
     (v_totals ->> 'total')::numeric,
-    p_shipping_address,
-    coalesce(p_billing_address, p_shipping_address),
+    p_delivery_address,
+    coalesce(p_billing_address, p_delivery_address),
     nullif(trim(p_payment_method), ''),
     nullif(trim(p_notes), '')
   )

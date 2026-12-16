@@ -5,6 +5,7 @@ import Badge from '@/components/ui/Badge';
 import Card from '@/components/ui/Card';
 import CartIcon from '@/components/ui/CartIcon';
 import StarRating from '@/components/ui/StarRating';
+import ProductColorSwatches from '@/components/ProductColorSwatches';
 import {
   ApiError,
   discountPercent,
@@ -14,6 +15,7 @@ import {
   type Product
 } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
+import { normalizeColorVariants } from '@/lib/productColors';
 
 function CartCheckIcon() {
   return (
@@ -57,7 +59,9 @@ export default function ProductCard({ product }: { product: Product }) {
   const soldOut = product.stock_quantity <= 0;
   const rating = toNumber(product.average_rating);
   const reviewCount = toNumber(product.review_count);
+  const colorVariants = normalizeColorVariants(product.color_variants);
 
+  const [selectedColor, setSelectedColor] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [added, setAdded] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -120,6 +124,11 @@ export default function ProductCard({ product }: { product: Product }) {
       ? `${product.name} added to cart`
       : `Add ${product.name} to cart`;
 
+  const selectedVariant = selectedColor
+    ? colorVariants.find((variant) => variant.name === selectedColor) ?? null
+    : null;
+  const displayImage = selectedVariant?.image_url || product.image_url;
+
   return (
     <Card
       square
@@ -155,13 +164,15 @@ export default function ProductCard({ product }: { product: Product }) {
         </p>
       )}
 
-      <Link href={`/product/${product.slug}`} className="flex flex-1 flex-col">
+      <Link href={`/product/${product.slug}`} className="block">
         <div className="relative aspect-[4/3] overflow-hidden bg-canvas">
-          {product.image_url ? (
+          {displayImage ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img
-              src={product.image_url}
-              alt={product.name}
+              src={displayImage}
+              alt={
+                selectedVariant ? `${product.name} in ${selectedVariant.name}` : product.name
+              }
               loading="lazy"
               className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
             />
@@ -181,30 +192,43 @@ export default function ProductCard({ product }: { product: Product }) {
             </Badge>
           )}
         </div>
-
-        <div className="flex flex-1 flex-col gap-1 p-4">
-          {/* Brand is intentionally not shown on product cards.
-          <p className="text-xs uppercase tracking-wide text-faint">
-            {product.brand || product.categories?.name || 'Shara'}
-          </p>
-          */}
-          <h2 className="font-medium leading-snug text-ink">{product.name}</h2>
-          <p className="break-words text-sm text-subtle">
-            {product.short_description || product.description || ''}
-          </p>
-
-          <div className="mt-auto flex flex-wrap items-baseline gap-x-2 gap-y-1 pt-3">
-            {onSale && (
-              <span className="text-sm text-faint line-through">{formatPrice(compareAt)}</span>
-            )}
-            <span className="font-semibold text-ink">{formatPrice(price)}</span>
-            {discount !== null && (
-              <span className="text-sm font-semibold text-success-800">{discount}% off</span>
-            )}
-          </div>
-          <StarRating rating={rating} count={reviewCount} className="mt-1.5" />
-        </div>
       </Link>
+
+      <div className="flex flex-1 flex-col gap-1 p-4">
+        {/* Brand is intentionally not shown on product cards.
+        <p className="text-xs uppercase tracking-wide text-faint">
+          {product.brand || product.categories?.name || 'Shara'}
+        </p>
+        */}
+        <Link href={`/product/${product.slug}`} className="focus:outline-none">
+          <h2 className="font-medium leading-snug text-ink">{product.name}</h2>
+        </Link>
+        <p className="break-words text-sm text-subtle">
+          {product.short_description || product.description || ''}
+        </p>
+
+        {colorVariants.length > 0 && (
+          <ProductColorSwatches
+            variants={colorVariants}
+            selectedName={selectedVariant?.name ?? null}
+            onSelect={setSelectedColor}
+            className="mt-2"
+          />
+        )}
+
+        <div className="mt-auto flex flex-wrap items-baseline gap-x-2 gap-y-1 pt-3">
+          {onSale && (
+            <span className="text-sm text-faint line-through">
+              {formatPrice(compareAt, product.currency)}
+            </span>
+          )}
+          <span className="font-semibold text-ink">{formatPrice(price, product.currency)}</span>
+          {discount !== null && (
+            <span className="text-sm font-semibold text-brand">{discount}% off</span>
+          )}
+        </div>
+        <StarRating rating={rating} count={reviewCount} className="mt-1.5" />
+      </div>
     </Card>
   );
 }

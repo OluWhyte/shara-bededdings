@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/router';
 import Alert from '@/components/ui/Alert';
 import Badge from '@/components/ui/Badge';
+import ProductColorSwatches from '@/components/ProductColorSwatches';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import { Input, Select, Textarea } from '@/components/ui/Field';
@@ -21,6 +22,7 @@ import {
   type Review
 } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
+import { normalizeColorVariants } from '@/lib/productColors';
 
 export default function ProductPage() {
   const router = useRouter();
@@ -33,6 +35,7 @@ export default function ProductPage() {
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [selectedColor, setSelectedColor] = useState<string | null>(null);
 
   const [rating, setRating] = useState(5);
   const [reviewTitle, setReviewTitle] = useState('');
@@ -59,6 +62,7 @@ export default function ProductPage() {
     setReviews([]);
     setReviewMessage(null);
     setReviewError(null);
+    setSelectedColor(null);
 
     void (async () => {
       try {
@@ -172,6 +176,11 @@ export default function ProductPage() {
       )
     )
   );
+  const colorVariants = normalizeColorVariants(product.color_variants);
+  const selectedVariant = selectedColor
+    ? colorVariants.find((variant) => variant.name === selectedColor) ?? null
+    : null;
+  const mainImage = selectedVariant?.image_url || images[0];
 
   return (
     <div className="grid grid-cols-1 gap-8 md:grid-cols-2 md:gap-10">
@@ -184,9 +193,13 @@ export default function ProductPage() {
       </Head>
       <div className="space-y-3">
         <Card tone="canvas" className="aspect-[4/3] overflow-hidden">
-          {images[0] ? (
+          {mainImage ? (
             // eslint-disable-next-line @next/next/no-img-element
-            <img src={images[0]} alt={product.name} className="h-full w-full object-cover" />
+            <img
+              src={mainImage}
+              alt={selectedVariant ? `${product.name} in ${selectedVariant.name}` : product.name}
+              className="h-full w-full object-cover"
+            />
           ) : (
             <div className="flex h-full items-center justify-center text-xs uppercase tracking-widest text-faint">
               No photo yet
@@ -219,14 +232,28 @@ export default function ProductPage() {
 
         <div className="mt-4 flex flex-wrap items-baseline gap-3">
           {compareAt !== null && compareAt > price && (
-            <span className="text-base text-faint line-through">{formatPrice(compareAt)}</span>
+            <span className="text-base text-faint line-through">
+              {formatPrice(compareAt, product.currency)}
+            </span>
           )}
-          <span className="text-2xl font-semibold text-ink">{formatPrice(price)}</span>
+          <span className="text-2xl font-semibold text-ink">
+            {formatPrice(price, product.currency)}
+          </span>
           {discount !== null && (
-            <span className="text-base font-semibold text-success-800">{discount}% off</span>
+            <span className="text-base font-semibold text-brand">{discount}% off</span>
           )}
         </div>
         <StarRating rating={averageRating} count={reviewCount} size="md" className="mt-2" />
+
+        {colorVariants.length > 0 && (
+          <ProductColorSwatches
+            variants={colorVariants}
+            selectedName={selectedVariant?.name ?? null}
+            onSelect={setSelectedColor}
+            size="md"
+            className="mt-4"
+          />
+        )}
 
         <p className="mt-4 break-words text-muted">
           {product.description || product.short_description}

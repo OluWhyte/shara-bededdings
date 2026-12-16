@@ -5,7 +5,14 @@ import Alert from '@/components/ui/Alert';
 import Badge from '@/components/ui/Badge';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
-import { formatPrice, toNumber, type Order, type Product } from '@/lib/api';
+import {
+  CURRENCY,
+  formatPrice,
+  normalizeCurrency,
+  toNumber,
+  type Order,
+  type Product
+} from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { orderStatusTone, paymentStatusTone } from '@/lib/status';
 
@@ -58,7 +65,18 @@ export default function AdminDashboardPage() {
     ['pending', 'processing', 'shipped'].includes(order.status)
   );
   const paidOrders = orders.filter((order) => order.payment_status === 'paid');
-  const paidRevenue = paidOrders.reduce((sum, order) => sum + toNumber(order.total), 0);
+  // Never add Naira and Dollar totals together; show paid revenue per currency.
+  const paidRevenueByCurrency = paidOrders.reduce<Record<string, number>>((totals, order) => {
+    const currency = normalizeCurrency(order.currency);
+    totals[currency] = (totals[currency] ?? 0) + toNumber(order.total);
+    return totals;
+  }, {});
+  const paidRevenueLabel =
+    Object.keys(paidRevenueByCurrency).length > 0
+      ? Object.entries(paidRevenueByCurrency)
+          .map(([currency, amount]) => formatPrice(amount, currency))
+          .join(' + ')
+      : formatPrice(0, CURRENCY);
   const recentOrders = [...orders]
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
     .slice(0, 5);
@@ -96,7 +114,7 @@ export default function AdminDashboardPage() {
         />
         <StatCard
           label="Paid revenue"
-          value={formatPrice(paidRevenue)}
+          value={paidRevenueLabel}
           hint={`${paidOrders.length} paid orders`}
         />
       </div>
@@ -141,7 +159,7 @@ export default function AdminDashboardPage() {
                   </Badge>
                   <Badge tone={orderStatusTone(order.status)}>{order.status}</Badge>
                   <span className="ml-auto w-20 shrink-0 text-right text-sm font-semibold sm:ml-0">
-                    {formatPrice(order.total)}
+                    {formatPrice(order.total, order.currency)}
                   </span>
                 </li>
               ))}
@@ -165,6 +183,13 @@ export default function AdminDashboardPage() {
               >
                 <p className="text-sm font-medium">Manage orders</p>
                 <p className="text-xs text-subtle">Fulfilment and payment status</p>
+              </Link>
+              <Link
+                href="/admin/delivery"
+                className="block rounded-control border border-line px-3 py-2.5 hover:border-ink hover:bg-sand-50"
+              >
+                <p className="text-sm font-medium">Delivery fee</p>
+                <p className="text-xs text-subtle">Fees and free-delivery thresholds</p>
               </Link>
               <Link
                 href="/"

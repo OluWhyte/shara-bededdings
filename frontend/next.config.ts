@@ -11,6 +11,15 @@ const nextConfig = {
   // Next 16 writes an AGENTS.md into the project on every dev/build run; this
   // repo keeps its notes in README.md and AdminPanel.md instead.
   agentRules: false,
+  async redirects() {
+    return [
+      {
+        source: '/profile',
+        destination: '/account#update-profile',
+        permanent: false
+      }
+    ];
+  },
   // Product photos are plain <img> tags loaded straight from Supabase Storage.
   // next/image would push every photo through Vercel's image optimizer, which is
   // metered per source image on Hobby, for no benefit on a fixed catalogue of

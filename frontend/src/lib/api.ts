@@ -8,7 +8,60 @@ export const API_BASE_URL = (
   process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'
 ).replace(/\/+$/, '');
 
-export const CURRENCY = process.env.NEXT_PUBLIC_CURRENCY || 'USD';
+export const CURRENCY_OPTIONS = [
+  { value: 'NGN', label: 'Nigerian Naira (NGN)', symbol: '₦' },
+  { value: 'USD', label: 'US Dollar (USD)', symbol: '$' }
+] as const;
+
+export type CurrencyCode = (typeof CURRENCY_OPTIONS)[number]['value'];
+
+export const SUPPORTED_CURRENCIES: readonly CurrencyCode[] = CURRENCY_OPTIONS.map(
+  (option) => option.value
+);
+
+function configuredCurrency(): CurrencyCode {
+  const raw = String(process.env.NEXT_PUBLIC_CURRENCY || 'NGN').trim().toUpperCase();
+  return SUPPORTED_CURRENCIES.includes(raw as CurrencyCode) ? (raw as CurrencyCode) : 'NGN';
+}
+
+/**
+ * Fallback currency for legacy rows and API responses before a product's own
+ * currency is known. Products store their currency in the database.
+ */
+export const CURRENCY: CurrencyCode = configuredCurrency();
+
+export function isCurrencyCode(value: unknown): value is CurrencyCode {
+  return (
+    typeof value === 'string' &&
+    SUPPORTED_CURRENCIES.includes(value.trim().toUpperCase() as CurrencyCode)
+  );
+}
+
+export function normalizeCurrency(
+  value: unknown,
+  fallback: CurrencyCode = CURRENCY
+): CurrencyCode {
+  const code = typeof value === 'string' ? value.trim().toUpperCase() : '';
+  return SUPPORTED_CURRENCIES.includes(code as CurrencyCode) ? (code as CurrencyCode) : fallback;
+}
+
+export function currencySymbol(value: unknown): string {
+  const code = normalizeCurrency(value);
+  return CURRENCY_OPTIONS.find((option) => option.value === code)?.symbol ?? code;
+}
+
+export function currencyLabel(value: unknown): string {
+  const code = normalizeCurrency(value);
+  return CURRENCY_OPTIONS.find((option) => option.value === code)?.label ?? code;
+}
+
+export const HOMEPAGE_SECTION_OPTIONS = [
+  { key: 'best_of_sale', label: 'Best of Sale' },
+  { key: 'new_trending', label: 'New & Trending' },
+  { key: 'shop_the_look', label: 'Shop the Look' }
+] as const;
+
+export type HomepageSection = (typeof HOMEPAGE_SECTION_OPTIONS)[number]['key'];
 
 export type Category = {
   id: string;
@@ -28,6 +81,50 @@ export type ProductImage = {
   is_primary: boolean | null;
 };
 
+export type ProductColorVariant = {
+  name: string;
+  hex: string | null;
+  image_url: string | null;
+};
+
+export const PRODUCT_SORT_OPTIONS = [
+  { value: 'newest', label: 'Newest first' },
+  { value: 'price-asc', label: 'Price: low to high' },
+  { value: 'price-desc', label: 'Price: high to low' },
+  { value: 'name', label: 'Name: A–Z' }
+] as const;
+
+export type ProductSort = (typeof PRODUCT_SORT_OPTIONS)[number]['value'];
+
+export type ProductFacetOption = {
+  value: string;
+  count: number;
+};
+
+export type ProductFacets = {
+  materials: ProductFacetOption[];
+  sizes: ProductFacetOption[];
+  colors: ProductFacetOption[];
+  patterns: ProductFacetOption[];
+  brands: ProductFacetOption[];
+  currencies: ProductFacetOption[];
+  /** Currency the price range belongs to, or null when the result mixes currencies. */
+  price_currency: CurrencyCode | null;
+  price_min: number | null;
+  price_max: number | null;
+  in_stock_count: number;
+  on_sale_count: number;
+};
+
+export type ProductListResponse = {
+  items: Product[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  facets: ProductFacets;
+};
+
 export type Product = {
   id: string;
   name: string;
@@ -41,13 +138,17 @@ export type Product = {
   thread_count: number | null;
   size: string | null;
   color: string | null;
+  color_variants?: ProductColorVariant[] | null;
   pattern: string | null;
   price: number | string;
+  currency?: CurrencyCode | null;
   compare_at_price: number | string | null;
   stock_quantity: number;
   low_stock_threshold: number | null;
   is_active: boolean;
   is_featured: boolean;
+  show_on_homepage: boolean;
+  homepage_sections?: HomepageSection[];
   care_instructions: string | null;
   created_at: string;
   updated_at: string | null;
@@ -82,11 +183,29 @@ export type OrderItem = {
 
 /** Quote returned by GET /api/cart/totals and used by create_order. */
 export type CartTotals = {
+  currency?: CurrencyCode;
   subtotal: number;
   tax: number;
-  shipping: number;
+  delivery_fee: number;
   total: number;
-  free_shipping_threshold: number;
+  /** Null when free delivery is disabled for the order currency. */
+  free_delivery_threshold: number | null;
+};
+
+/** Editable delivery-fee settings from GET /api/delivery-settings. */
+export type DeliverySettings = {
+  ngn_delivery_fee: number;
+  ngn_free_delivery_threshold: number | null;
+  usd_delivery_fee: number;
+  usd_free_delivery_threshold: number | null;
+};
+
+/** Must match public.store_settings defaults in supabase/schema.sql. */
+export const DEFAULT_DELIVERY_SETTINGS: DeliverySettings = {
+  ngn_delivery_fee: 0,
+  ngn_free_delivery_threshold: null,
+  usd_delivery_fee: 9.99,
+  usd_free_delivery_threshold: 150
 };
 
 export type Order = {
@@ -96,11 +215,12 @@ export type Order = {
   phone: string | null;
   status: 'pending' | 'processing' | 'shipped' | 'delivered' | 'cancelled';
   payment_status: 'pending' | 'paid' | 'failed' | 'refunded';
+  currency?: CurrencyCode;
   subtotal: number | string;
   tax: number | string;
-  shipping: number | string;
+  delivery_fee: number | string;
   total: number | string;
-  shipping_address: Record<string, unknown> | null;
+  delivery_address: Record<string, unknown> | null;
   billing_address: Record<string, unknown> | null;
   payment_method: string | null;
   notes: string | null;
@@ -216,19 +336,29 @@ export function notifyCartUpdated(): void {
   }
 }
 
-/** Formats a price. Numeric columns arrive as strings or numbers, never both. */
-export function formatPrice(value: number | string | null | undefined): string {
+/** Formats a price in the product/order currency (falling back to the store default). */
+export function formatPrice(
+  value: number | string | null | undefined,
+  currency?: unknown
+): string {
   const amount = toNumber(value);
+  const code = normalizeCurrency(currency, CURRENCY);
   try {
-    // No explicit fraction digits: Intl already knows that USD needs 2 and JPY
-    // needs 0, so prices stay consistent within a currency.
-    return new Intl.NumberFormat(undefined, {
+    return new Intl.NumberFormat(code === 'NGN' ? 'en-NG' : 'en-US', {
       style: 'currency',
-      currency: CURRENCY
+      currency: code,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
     }).format(amount);
   } catch {
-    return `${CURRENCY} ${amount.toFixed(2)}`;
+    return `${currencySymbol(code)}${amount.toFixed(2)}`;
   }
+}
+
+/** Price value for an editable numeric input: two decimal places, no symbol or grouping. */
+export function formatPriceInput(value: number | string | null | undefined): string {
+  if (value === null || value === undefined || value === '') return '';
+  return toNumber(value).toFixed(2);
 }
 
 /** Whole-number percentage off when the former/compare-at price is higher. */

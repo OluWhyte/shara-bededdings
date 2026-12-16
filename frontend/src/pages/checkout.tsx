@@ -73,7 +73,7 @@ export default function CheckoutPage() {
     setSubmitting(true);
     setError(null);
     try {
-      const shipping_address = {
+      const delivery_address = {
         full_name: fullName.trim(),
         phone: phone.trim() || null,
         line1: line1.trim(),
@@ -83,24 +83,69 @@ export default function CheckoutPage() {
         postal_code: postalCode.trim() || null,
         country: country.trim()
       };
-      // Only product ids and quantities are sent. The server prices every line,
-      // applies the shipping/tax rules, checks and decrements stock, writes the
-      // order and clears the cart in one transaction (public.create_order).
       const result = await authedFetch<{ success: boolean; order: Order }>('/api/orders', {
         method: 'POST',
         body: JSON.stringify({
           items: items.map((item) => ({ product_id: item.product_id, quantity: item.quantity })),
-          shipping_address,
+          delivery_address,
           email: user.email ?? undefined,
           phone: phone.trim() || undefined,
           notes: notes.trim() || undefined
         })
       });
       notifyCartUpdated();
-      await router.push(`/orders?placed=${result.order.id}`);
+
+      // ─────────────────────────────────────────────────────────────────────────
+      // TEMPORARY: Payment gateway not yet connected.
+      //
+      // Instead of redirecting to a payment page, we build a WhatsApp message
+      // containing the full order details so the sales team can manually confirm
+      // payment and arrange delivery.
+      //
+      // TODO (developer): When a payment provider (Paystack, Flutterwave, etc.)
+      // is integrated, replace this block with a redirect to the payment page,
+      // e.g.:  router.push(`/payment?order=${result.order.id}`)
+      // ─────────────────────────────────────────────────────────────────────────
+      const order = result.order;
+      const orderRef = order.id.slice(0, 8).toUpperCase();
+      const itemLines = items
+        .map((item) => `  • ${item.products?.name ?? 'Product'} × ${item.quantity} — ${formatPrice(toNumber(item.products?.price ?? 0) * item.quantity)}`)
+        .join('\n');
+      const addressLine = [
+        delivery_address.full_name,
+        delivery_address.line1,
+        delivery_address.line2,
+        delivery_address.city,
+        delivery_address.region,
+        delivery_address.country,
+      ].filter(Boolean).join(', ');
+
+      const message = [
+        `🛒 *New Order — #${orderRef}*`,
+        '',
+        `*Customer:* ${delivery_address.full_name}`,
+        `*Email:* ${user.email ?? '—'}`,
+        `*Phone:* ${(delivery_address.phone ?? phone.trim()) || '—'}`,
+        '',
+        `*Items:*`,
+        itemLines,
+        '',
+        `*Subtotal:* ${formatPrice(totals?.subtotal)}`,
+        `*Delivery:* ${totals && toNumber(totals.delivery_fee) === 0 ? 'Free' : formatPrice(totals?.delivery_fee)}`,
+        `*Total:* ${formatPrice(totals?.total)}`,
+        '',
+        `*Delivery address:* ${addressLine}`,
+        notes.trim() ? `*Notes:* ${notes.trim()}` : '',
+        '',
+        `Please confirm payment to process this order.`,
+      ].filter((line) => line !== undefined && !(line === '' && false)).join('\n');
+
+      const waUrl = `https://wa.me/2349021376882?text=${encodeURIComponent(message)}`;
+      window.open(waUrl, '_blank', 'noopener,noreferrer');
+
+      await router.push(`/orders?placed=${order.id}`);
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : 'Could not place your order.';
-      // Stock or cart may have changed while the form was open; refresh the quote.
       await load();
       setError(message);
     } finally {
@@ -133,7 +178,9 @@ export default function CheckoutPage() {
     return <Skeleton className="mx-auto h-64 max-w-4xl" />;
   }
 
-  const shipping = totals ? toNumber(totals.shipping) : 0;
+  const deliveryFee = totals ? toNumber(totals.delivery_fee) : 0;
+  const freeDeliveryThreshold = totals?.free_delivery_threshold ?? null;
+  const orderCurrency = totals?.currency ?? items[0]?.products?.currency ?? undefined;
 
   return (
     <div className="mx-auto max-w-4xl">
@@ -211,32 +258,38 @@ export default function CheckoutPage() {
                     {item.products?.name ?? 'Unavailable product'} × {item.quantity}
                   </span>
                   <span className="shrink-0">
-                    {formatPrice(toNumber(item.products?.price) * item.quantity)}
+                    {formatPrice(
+                      toNumber(item.products?.price) * item.quantity,
+                      item.products?.currency ?? orderCurrency
+                    )}
                   </span>
                 </li>
               ))}
             </ul>
             <div className="space-y-1 border-t border-line pt-2 text-sm">
-              <SummaryRow label="Subtotal">{formatPrice(totals?.subtotal)}</SummaryRow>
-              <SummaryRow label="Shipping">
-                {shipping === 0 ? 'Free' : formatPrice(shipping)}
+              <SummaryRow label="Subtotal">
+                {formatPrice(totals?.subtotal, orderCurrency)}
               </SummaryRow>
-              <SummaryRow label="Tax">{formatPrice(totals?.tax)}</SummaryRow>
+              <SummaryRow label="Delivery fee">
+                {deliveryFee === 0 ? 'Free' : formatPrice(deliveryFee, orderCurrency)}
+              </SummaryRow>
+              <SummaryRow label="Tax">{formatPrice(totals?.tax, orderCurrency)}</SummaryRow>
               <SummaryRow
                 label="Total"
                 emphasis
                 className="border-t border-line pt-1 text-base font-semibold"
               >
-                {formatPrice(totals?.total)}
+                {formatPrice(totals?.total, orderCurrency)}
               </SummaryRow>
             </div>
             <Button type="submit" variant="primary" size="block" disabled={submitting}>
               {submitting ? 'Placing order…' : 'Place order'}
             </Button>
             <p className="text-xs text-faint">
-              Online payment is not connected yet: the order is recorded with payment pending and
-              the shop will arrange payment and delivery with you. Totals are recalculated by the
-              server when the order is placed.
+              After placing your order you will be taken to WhatsApp to confirm payment with our team. We will arrange delivery once payment is confirmed.
+              {freeDeliveryThreshold !== null && freeDeliveryThreshold > 0
+                ? ` Free delivery on orders of ${formatPrice(freeDeliveryThreshold, orderCurrency)} or more.`
+                : ''}
             </p>
           </Card>
         </form>

@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
 import Button from '@/components/ui/Button';
+import BrandLogo from '@/components/BrandLogo';
 import CartIcon from '@/components/ui/CartIcon';
 import { useAuth } from '@/lib/auth';
 
@@ -16,22 +17,12 @@ const MENU_ITEMS = [
     icon: <CartIcon />,
   },
   {
-    href: '/profile',
-    label: 'Profile',
-    icon: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" className="h-5 w-5 shrink-0" aria-hidden>
-        <circle cx="12" cy="8" r="4" />
-        <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7" />
-      </svg>
-    ),
-  },
-  {
     href: '/account',
     label: 'My account',
     icon: (
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" className="h-5 w-5 shrink-0" aria-hidden>
-        <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-        <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+        <circle cx="12" cy="8" r="4" />
+        <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7" />
       </svg>
     ),
   },
@@ -97,6 +88,19 @@ export default function Nav() {
   const { user, loading, configured, signOut, authedFetch } = useAuth();
   const [cartCount, setCartCount] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
+  const headerRef = useRef<HTMLElement>(null);
+
+  // Close menu when clicking outside the header
+  useEffect(() => {
+    if (!menuOpen) return;
+    function handleClickOutside(e: MouseEvent) {
+      if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [menuOpen]);
 
   // The cart lives on the server, so the count is fetched for signed-in users
   // and refreshed whenever a page dispatches `shara:cart-updated`.
@@ -147,21 +151,23 @@ export default function Nav() {
   }
 
   return (
-    <header className="sticky top-0 z-20 border-b border-line bg-page/90 backdrop-blur">
+    <header ref={headerRef} className="sticky top-0 z-20 border-b border-line bg-page/90 backdrop-blur">
       <nav
-        className="mx-auto flex max-w-6xl items-center gap-3 px-4 py-2.5 sm:py-3"
+        className="mx-auto flex w-full items-center gap-3 px-4 py-2.5 sm:px-6 sm:py-3 lg:px-10"
         aria-label="Main"
       >
         <Link
           href="/"
-          className="mr-auto whitespace-nowrap text-lg font-semibold tracking-tight"
+          className="mr-auto flex shrink-0 items-center"
+          aria-label="Shara Beddings & Interiors — home"
           onClick={() => setMenuOpen(false)}
         >
-          Shara<span className="text-faint"> Beddings</span>
+          <BrandLogo className="h-11 w-auto sm:h-12" alt="" />
         </Link>
 
-        <div className="hidden items-center gap-0.5 lg:flex">
-          {MENU_ITEMS.map((item) => (
+        {/* Centre: main nav links (desktop only) */}
+        <div className="hidden flex-1 items-center justify-center gap-0.5 lg:flex">
+          {MENU_ITEMS.filter(item => item.href !== '/cart' && item.href !== '/account').map((item) => (
             <Link
               key={item.href}
               href={item.href}
@@ -172,17 +178,36 @@ export default function Nav() {
           ))}
         </div>
 
-        <div className="hidden items-center gap-2 lg:flex">
-          {loading ? (
-            <span className="px-3 text-sm text-faint">…</span>
-          ) : user ? (
-            <>
-              <span className="text-sm text-subtle">Signed in</span>
-              <Button variant="ghost" onClick={signOutAndClose}>
-                Sign out
-              </Button>
-            </>
-          ) : (
+        {/* Right: cart + account + sign in (desktop only) */}
+        <div className="hidden items-center gap-1 lg:flex">
+          <Link
+            href="/account"
+            className={`inline-flex items-center gap-1.5 ${navClass(router.pathname === '/account')}`}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4 shrink-0" aria-hidden>
+              <circle cx="12" cy="8" r="4" />
+              <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7" />
+            </svg>
+            My account
+          </Link>
+          <Link
+            href="/cart"
+            aria-label={cartCount > 0 ? `Cart (${cartCount})` : 'Cart'}
+            className={`relative inline-flex items-center gap-1.5 ${navClass(router.pathname === '/cart')}`}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4 shrink-0" aria-hidden>
+              <path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z" />
+              <line x1="3" y1="6" x2="21" y2="6" />
+              <path d="M16 10a4 4 0 0 1-8 0" />
+            </svg>
+            {labelFor('/cart', 'Cart')}
+            {cartCount > 0 && (
+              <span className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-ink text-[10px] font-semibold leading-none text-surface">
+                {cartCount > 9 ? '9+' : cartCount}
+              </span>
+            )}
+          </Link>
+          {!loading && !user && (
             <Link href="/login" className={navClass(router.pathname === '/login')}>
               {configured ? 'Sign in' : 'Sign in (setup needed)'}
             </Link>

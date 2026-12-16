@@ -19,7 +19,7 @@ const TONES: Record<BadgeTone, string> = {
   progress: 'bg-progress-100 text-progress-800',
   danger: 'bg-danger-100 text-danger-700',
   inverse: 'bg-shell/80 text-surface',
-  sale: 'bg-accent-500 text-surface'
+  sale: 'bg-brand text-surface'
 };
 
 const SHAPES: Record<BadgeShape, string> = {

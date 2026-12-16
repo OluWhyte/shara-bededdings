@@ -11,10 +11,22 @@ The admin functionality has two layers:
   - **`/admin/dashboard`** — overview: product/order/low-stock/paid-revenue
     stats, recent orders, quick actions. All signed-in admin pages share the
     dark admin header (admin badge, storefront link, account email, sign out)
-    and a side navigation (`Overview`, `Products`, `Orders`).
+    and a side navigation (`Overview`, `Products`, `Orders`, `Delivery fee`,
+    `Landing page`).
   - **`/admin/products`** — product create / edit / delete, hero and gallery
-    photo uploads, gallery photo removal.
-  - **`/admin/orders`** — order status and payment status updates.
+    photo uploads, gallery photo removal, available colour swatches tagged to
+    product photos, a **Show on homepage** checkbox (also on every row in the
+    product list), and **Homepage placement** checkboxes for Best of Sale, New &
+    Trending and Shop the Look.
+  - **`/admin/orders`** — order status and payment status updates, including the
+    delivery fee captured with each order.
+  - **`/admin/delivery`** — edit the delivery fee and optional free-delivery
+    threshold for Naira and US Dollars. Saving updates the storefront totals for
+    future orders; existing orders keep the fee they were charged.
+  - **`/admin/landing`** — edit the storefront landing page: hero background
+    (video or image) and copy/buttons, image banner, section headings, and the
+    video call-to-action. Supports image uploads for the hero, banner and video
+    cover.
   - **`/admin`** — redirects to `/admin/dashboard` for admins, otherwise to
     `/admin/login`.
 - **API:** the `/api/admin/*` routes below. The UI calls them, and they remain
@@ -54,9 +66,10 @@ leak.
 ### `GET /api/admin/products`
 
 All products **including inactive ones** (the public `/api/products` shows active
-only), each with `categories` and `product_images`. Optional `?search=` matches
-`name` or `sku`; filter punctuation is stripped and quoted, so searches with
-commas or parentheses return results instead of a 500.
+only), each with `categories`, `product_images` and flattened
+`homepage_sections`. Optional `?search=` matches `name` or `sku`; filter
+punctuation is stripped and quoted, so searches with commas or parentheses
+return results instead of a 500.
 
 ### `POST /api/admin/products`
 
@@ -76,13 +89,17 @@ bucket with the admin's own JWT and are recorded in `product_images`.
 | `thread_count` | int | no | |
 | `size` | string | yes | |
 | `color` | string | yes | |
+| `color_variants` | JSON string | no | up to 8 colour options, e.g. `[{"name":"White","hex":"#ffffff","image_ref":"hero"}]`. Tag a colour to `hero`, `gallery:<uuid>`, `new-gallery:<index>`, or pass a direct `image_url`. References are resolved to final photo URLs in `products.color_variants`. |
 | `pattern` | string | no | |
 | `price` | number | yes | ≥ 0 |
+| `currency` | string | no | `NGN` (default) or `USD`; stored on the product and used for display, cart and order totals |
 | `compare_at_price` | number | no | ≥ 0 |
 | `stock_quantity` | int | no | defaults to `0` |
 | `low_stock_threshold` | int | no | defaults to the column value |
 | `is_active` | boolean | no | accepts `true`/`false` or `"true"`/`"false"` |
 | `is_featured` | boolean | no | accepts `true`/`false` or `"true"`/`"false"` |
+| `show_on_homepage` | boolean | no | defaults to `true`; `false` hides the product from all homepage sections and the homepage grid while leaving it active in categories and on its product page |
+| `homepage_sections` | JSON string | no | array of curated placements: `best_of_sale`, `new_trending`, `shop_the_look`. Replaces existing placements; `[]` clears them. "New arrivals" and the main product grid are automatic |
 | `care_instructions` | string | no | |
 | `image` | file | no | hero photo, ≤ 4 MB. Saved to `products.image_url` and mirrored into `product_images` as `is_primary = true` |
 | `images` | files | no | up to 6 gallery photos appended to `product_images` |
@@ -107,7 +124,8 @@ curl -X POST http://localhost:3001/api/admin/products \
   -F 'images=@/path/to/detail-2.jpg'
 ```
 
-Returns `201` with the product row plus `categories` and `product_images`.
+Returns `201` with the product row plus `categories`, `product_images` and
+`homepage_sections`.
 
 ### `PUT /api/admin/products/:id`
 
@@ -116,8 +134,28 @@ Returns `201` with the product row plus `categories` and `product_images`.
 Unknown keys are ignored. A new `image` replaces `image_url` and the primary
 `product_images` row; `images` are appended to the gallery.
 
-Returns the updated row with `product_images`, `404` if the id does not exist,
-`409` if the new slug/SKU collides with another product.
+Sending `homepage_sections` replaces the product's curated placements (`[]`
+clears them), even when no other field changes. Returns the updated row with
+`product_images` and `homepage_sections`, `404` if the id does not exist, `409`
+if the new slug/SKU collides with another product.
+
+### Colour options
+
+`products.color_variants` is stored as
+`[{ "name": "White", "hex": "#ffffff", "image_url": "https://…" }]` (empty array
+by default). `hex` is optional — the storefront derives a swatch colour from the
+name when it is blank. In multipart requests the admin UI sends `image_ref`
+placeholders so a colour can be tagged to a photo uploaded in the same save:
+
+- `hero` — the product's main photo (`products.image_url`)
+- `gallery:<uuid>` — an existing `product_images` row
+- `new-gallery:<index>` — one of the `images` files uploaded in this request
+- direct `image_url` — any safe http(s) or root-relative URL
+
+The API validates every reference before uploading, stores the resolved URL, and
+returns `400` for invalid/duplicate colour names, bad hex codes, unsafe URLs or
+missing image references. Product cards (including the landing page) and the
+product detail page show the swatches; clicking one swaps the displayed photo.
 
 ### `DELETE /api/admin/products/:id`
 
@@ -152,6 +190,75 @@ Customers cannot call this route (`403`), and RLS blocks a direct
 `PATCH /rest/v1/orders` from the order's own owner. Customers also cannot insert
 orders directly: `INSERT` is revoked and the only write path is
 `public.create_order()`.
+
+## Delivery settings
+
+Delivery fees and free-delivery thresholds are stored per currency in the
+`store_settings` singleton row. Customers read them without a token for cart and
+checkout totals; the database functions (`order_delivery_fee`, `order_totals`
+and `create_order`) apply the same rules, and each order snapshots its fee.
+
+### `GET /api/delivery-settings`
+
+Public. Returns the effective settings (`DEFAULT_DELIVERY_SETTINGS` if the row
+has not been seeded):
+
+```json
+{
+  "ngn_delivery_fee": 0,
+  "ngn_free_delivery_threshold": null,
+  "usd_delivery_fee": 9.99,
+  "usd_free_delivery_threshold": 150
+}
+```
+
+A null threshold means free delivery is never triggered for that currency.
+
+### `GET /api/admin/delivery-settings`
+
+Admin. Returns the same object for the admin editor.
+
+### `PUT /api/admin/delivery-settings`
+
+Admin. Partial update; only supplied fields change. Amounts must be finite,
+non-negative numbers; send `null` (or an empty field in the UI) to clear a
+free-delivery threshold. Returns the updated settings.
+
+## Landing page
+
+The public `GET /api/landing-content` route returns the singleton landing content
+row, filling in defaults when a column is missing. It is readable without a
+token so the storefront can render the hero, banner and section headings.
+
+### `GET /api/admin/landing-content`
+
+Returns the same complete content object for the admin editor.
+
+### `PUT /api/admin/landing-content`
+
+**Partial update**, `multipart/form-data`. Only supplied text fields change;
+unknown keys are ignored. All text is trimmed and length-capped, and CTA links
+must be an `http(s)`, `mailto` or `tel` URL, an anchor or a root-relative path
+(`javascript:` is rejected with `400`). Line breaks in headings are preserved.
+
+| Field | Type | Notes |
+|---|---|---|
+| `hero_media_type` | string | `video` (default) or `image` |
+| `hero_eyebrow`, `hero_title`, `hero_description` | string | hero copy |
+| `hero_primary_cta_label`, `hero_primary_cta_href` | string | empty label hides the button |
+| `hero_secondary_cta_label`, `hero_secondary_cta_href` | string | empty label hides the button |
+| `hero_video_url`, `hero_video_poster_url` | string | used when `hero_media_type = video` |
+| `hero_image_url`, `hero_image_alt` | string | used when `hero_media_type = image` |
+| `featured_heading`, `category_heading` | string | Best of Sale and Shop by Category titles |
+| `banner_image_url`, `banner_image_alt`, `banner_eyebrow`, `banner_title`, `banner_description` | string | image banner |
+| `video_heading`, `video_description`, `video_cta_label`, `video_cta_href`, `video_url`, `video_poster_url` | string | video call-to-action |
+| `hero_image` | file | replaces `hero_image_url`, ≤ 4 MB |
+| `hero_poster` | file | replaces `hero_video_poster_url`, ≤ 4 MB |
+| `banner_image` | file | replaces `banner_image_url`, ≤ 4 MB |
+| `video_poster` | file | replaces `video_poster_url`, ≤ 4 MB |
+
+Uploaded files go to the existing public `product-images` bucket under
+`landing-*` folders, using the same admin-only storage policies as products.
 
 ## Error format
 

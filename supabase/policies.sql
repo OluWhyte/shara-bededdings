@@ -4,6 +4,7 @@
 --   anon            read-only public catalogue (storefront, no login)
 --   authenticated   USER privilege: own cart, own orders, own reviews, own
 --                   profile. Cannot touch catalogue or other users' rows.
+--                   Public catalogue reads include the store delivery fee.
 --   admin           ADMIN privilege: full write on the catalogue and orders.
 --                   Identified by the signed JWT claim app_metadata.role.
 --
@@ -113,6 +114,28 @@ drop policy if exists products_admin_delete on public.products;
 create policy products_admin_delete on public.products
   for delete to authenticated
   using (public.is_admin());
+
+-- 3b. product_sections ------------------------------------------------------
+-- Public reads follow the same rule as products: only active products expose
+-- their homepage placements. Admins can read and write every placement.
+alter table public.product_sections enable row level security;
+
+drop policy if exists product_sections_read on public.product_sections;
+create policy product_sections_read on public.product_sections
+  for select to anon, authenticated
+  using (
+    public.is_admin()
+    or exists (
+      select 1 from public.products p
+      where p.id = product_sections.product_id and p.is_active
+    )
+  );
+
+drop policy if exists product_sections_admin_write on public.product_sections;
+create policy product_sections_admin_write on public.product_sections
+  for all to authenticated
+  using (public.is_admin())
+  with check (public.is_admin());
 
 -- 4. product_images ---------------------------------------------------------
 alter table public.product_images enable row level security;
@@ -277,7 +300,38 @@ create policy product_images_storage_delete on storage.objects
   for delete to authenticated
   using (bucket_id = 'product-images' and public.is_admin());
 
--- 12. order functions ---------------------------------------------------------
+-- 12. landing_page_content ----------------------------------------------------
+-- Public read for the storefront; only admins can change the landing copy.
+alter table public.landing_page_content enable row level security;
+
+drop policy if exists landing_page_content_read on public.landing_page_content;
+create policy landing_page_content_read on public.landing_page_content
+  for select to anon, authenticated
+  using (true);
+
+drop policy if exists landing_page_content_admin_write on public.landing_page_content;
+create policy landing_page_content_admin_write on public.landing_page_content
+  for all to authenticated
+  using (public.is_admin())
+  with check (public.is_admin());
+
+-- 13. store_settings ---------------------------------------------------------
+-- Public read so the cart and checkout can quote the delivery fee; only admins
+-- can change it.
+alter table public.store_settings enable row level security;
+
+drop policy if exists store_settings_read on public.store_settings;
+create policy store_settings_read on public.store_settings
+  for select to anon, authenticated
+  using (true);
+
+drop policy if exists store_settings_admin_write on public.store_settings;
+create policy store_settings_admin_write on public.store_settings
+  for all to authenticated
+  using (public.is_admin())
+  with check (public.is_admin());
+
+-- 14. order functions ---------------------------------------------------------
 -- create_order() is SECURITY DEFINER, which is the one deliberate exception to
 -- "every query runs as the caller": it is the single write path into orders and
 -- order_items now that direct INSERT is revoked. It takes the customer from
@@ -286,8 +340,8 @@ create policy product_images_storage_delete on storage.objects
 revoke all on function public.create_order(jsonb, jsonb, jsonb, text, text, text, text) from public, anon;
 grant execute on function public.create_order(jsonb, jsonb, jsonb, text, text, text, text) to authenticated;
 
-revoke all on function public.order_totals(numeric) from public, anon;
-grant execute on function public.order_totals(numeric) to authenticated;
+revoke all on function public.order_totals(numeric, text) from public, anon;
+grant execute on function public.order_totals(numeric, text) to authenticated;
 
-revoke all on function public.order_shipping(numeric) from public, anon;
-grant execute on function public.order_shipping(numeric) to authenticated;
+revoke all on function public.order_delivery_fee(numeric, text) from public, anon;
+grant execute on function public.order_delivery_fee(numeric, text) to authenticated;

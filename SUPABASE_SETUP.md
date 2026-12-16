@@ -29,16 +29,18 @@ There is deliberately **no `service_role` key anywhere**. See
 
 ## What was applied
 
-1. `supabase/schema.sql` — the 10 tables: `profiles`, `categories`, `products`,
-   `product_images`, `cart_items`, `orders`, `order_items`, `size_guide`,
-   `material_info`, `reviews`.
+1. `supabase/schema.sql` — the 13 tables: `profiles`, `categories`, `products`,
+   `product_sections`, `product_images`, `cart_items`, `orders`, `order_items`,
+   `size_guide`, `material_info`, `reviews`, `landing_page_content`,
+   `store_settings`.
 2. Same file, "Idempotent upgrades" section:
    - `products.image_url` column (the admin API writes to it — it was missing).
+   - `products.color_variants` JSONB column (default `[]`) for colour swatches tagged to product photos.
    - `set_updated_at()` trigger on `profiles`, `products`, `cart_items`, `orders`.
    - 7 indexes backing the API's filters, plus `idx_order_items_order`.
    - The `product-images` storage bucket (public).
 3. `supabase/seed.sql` — 7 categories, 12 size-guide rows, 5 material care rows.
-4. `supabase/policies.sql` — **RLS on all 10 tables + `storage.objects`**, plus
+4. `supabase/policies.sql` — **RLS on all 12 tables + `storage.objects`**, plus
    the `public.is_admin()` helper and a `reviews.reviewer_name` column so public
    review reads never touch `profiles`.
 5. Added 2026-12-15 (both applied to the live project):
@@ -46,13 +48,54 @@ There is deliberately **no `service_role` key anywhere**. See
      deleting an ordered product no longer fails).
    - Partial unique index `idx_cart_items_user_product` on
      `cart_items (user_id, product_id)`.
-   - `order_shipping()`, `order_totals()` and atomic `create_order()`
+   - `order_delivery_fee()`, `order_totals()` and atomic `create_order()`
      (`security definer`) — the only write path into orders; direct `INSERT` on
      `orders`/`order_items` is revoked from `anon` and `authenticated`.
    - `reviews_enforce_server_fields` trigger: overwrites `reviewer_name` from the
      reviewer's profile and derives `verified_purchase` from delivered orders.
-   - Function grants: `create_order`, `order_totals`, `order_shipping` executable
-     by `authenticated` only (not `anon`).
+   - Function grants: `create_order`, `order_totals`, `order_delivery_fee`
+     executable by `authenticated` only (not `anon`).
+   - `landing_page_content` singleton table (seeded with the default landing
+     copy) and its `updated_at` trigger. RLS gives `anon`/`authenticated`
+     read-only access and only admins write; landing image uploads reuse the
+     public `product-images` bucket.
+6. Added 2026-12-16 (applied to the live project): `products.color_variants`
+   (`jsonb not null default '[]'`) storing each product's available colours and
+   the product photo URL tagged to each colour. It is covered by the existing
+   `products` RLS policies (public read, admin-only write).
+7. Homepage curation (applied to the live project):
+   - `products.show_on_homepage` (`boolean not null default true`) so an admin
+     can hide a product from the homepage while keeping it active in categories
+     and on its product page.
+   - `product_sections (product_id, section, sort_order, created_at)` mapping
+     table for the curated **Best of Sale**, **New & Trending** and **Shop the
+     Look** carousels. `section` is constrained to `best_of_sale`,
+     `new_trending` or `shop_the_look`; deleting a product cascades its rows.
+   - RLS: public reads only placements for active products; admins can read and
+     write every placement. `policies.sql` must be re-run after `schema.sql`.
+   - Existing live catalogue was backfilled into the three curated sections so
+     the homepage did not go blank during the rollout; admins can edit those
+     placements from `/admin/products`.
+8. Per-product currency (applied to the live project on 2026-12-15):
+   - `products.currency` (`text not null default 'NGN'`, check `NGN`/`USD`) so
+     admins can choose Naira or US Dollars for each product. Existing products
+     become `NGN`.
+   - `orders.currency` (`text not null default 'NGN'`, check `NGN`/`USD`) so an
+     order keeps the currency it was charged in. `create_order()` copies the
+     currency from the products and rejects a cart that mixes currencies.
+   - Re-apply with
+     `supabase db query --remote=dlnnvvnotebhcnhsnqxh -f supabase/schema.sql --yes`
+     if you rebuild the project from scratch (the SQL is idempotent).
+9. Delivery fee settings (re-run `schema.sql` then `policies.sql` to apply):
+   - `orders.shipping` / `orders.shipping_address` are renamed to `delivery_fee`
+     / `delivery_address`; each order snapshots the fee charged at checkout.
+   - `store_settings` singleton (`id = 1`) stores `ngn_delivery_fee`,
+     `ngn_free_delivery_threshold`, `usd_delivery_fee` and
+     `usd_free_delivery_threshold` (a null threshold means free delivery is
+     never triggered). Public reads; admins write through `/admin/delivery`.
+   - `order_delivery_fee(p_subtotal, p_currency)` and
+     `order_totals(p_subtotal, p_currency)` read those settings, and
+     `create_order()` stores the resulting fee on the order.
 
 ## Security model
 

@@ -1,12 +1,11 @@
-const WHATSAPP_NUMBER = '2349021376882';
-const WHATSAPP_MESSAGE = 'Hi! I have a question about your bedding products.';
+import { whatsappUrl } from '@/lib/store';
 
-const whatsappUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(WHATSAPP_MESSAGE)}`;
+const WHATSAPP_URL = whatsappUrl('Hi! I have a question about your bedding products.');
 
 export default function WhatsAppFAB() {
   return (
     <a
-      href={whatsappUrl}
+      href={WHATSAPP_URL}
       target="_blank"
       rel="noopener noreferrer"
       aria-label="Chat with us on WhatsApp"

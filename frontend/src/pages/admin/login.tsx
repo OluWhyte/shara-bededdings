@@ -5,6 +5,7 @@ import { useRouter } from 'next/router';
 import { supabaseConfigError, getSupabase } from '@/lib/supabase';
 import { useAuth } from '@/lib/auth';
 import Alert from '@/components/ui/Alert';
+import BrandLogo from '@/components/BrandLogo';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import Skeleton from '@/components/ui/Skeleton';
@@ -56,10 +57,10 @@ export default function AdminLoginPage() {
 
       <div className="w-full max-w-sm">
         <div className="mb-6 text-center">
-          <p className="text-lg font-semibold tracking-tight">
-            Shara<span className="text-sand-500"> Beddings</span>
-          </p>
-          <p className="mt-3 inline-block rounded-chip bg-accent px-2 py-0.5 text-[10px] font-bold uppercase tracking-widest text-shell">
+          <div className="mx-auto mb-4 w-fit rounded-card bg-white px-5 py-3 shadow-lg">
+            <BrandLogo className="h-14 w-auto" />
+          </div>
+          <p className="inline-block rounded-chip bg-accent px-2 py-0.5 text-[10px] font-bold uppercase tracking-widest text-shell">
             Administrator access
           </p>
           <h1 className="mt-3 text-2xl font-semibold tracking-tight">Admin sign-in</h1>

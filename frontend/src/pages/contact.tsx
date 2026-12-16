@@ -2,16 +2,16 @@ import Head from 'next/head';
 import Card from '@/components/ui/Card';
 import LinkButton from '@/components/ui/LinkButton';
 import PageHeader from '@/components/ui/PageHeader';
+import {
+  STORE_DELIVERY,
+  STORE_EMAIL,
+  STORE_LOCATION,
+  STORE_PHONE_DISPLAY,
+  STORE_PHONE_HREF,
+  whatsappUrl
+} from '@/lib/store';
 
-// Placeholders until the store's real contact details are supplied. Override
-// them with NEXT_PUBLIC_CONTACT_EMAIL / NEXT_PUBLIC_CONTACT_PHONE /
-// NEXT_PUBLIC_WHATSAPP_NUMBER in frontend/.env.local (see env.example).
-const CONTACT_EMAIL = process.env.NEXT_PUBLIC_CONTACT_EMAIL || 'hello@sharabeddings.com';
-const CONTACT_PHONE = process.env.NEXT_PUBLIC_CONTACT_PHONE || '+234 800 000 0000';
-const WHATSAPP_NUMBER = process.env.NEXT_PUBLIC_WHATSAPP_NUMBER || '2348000000000';
-
-const phoneHref = `tel:${CONTACT_PHONE.replace(/[^\d+]/g, '')}`;
-const whatsappHref = `https://wa.me/${WHATSAPP_NUMBER.replace(/\D/g, '')}`;
+const WHATSAPP_HREF = whatsappUrl('Hi! I would like to place an order.');
 
 export default function ContactPage() {
   return (
@@ -26,41 +26,51 @@ export default function ContactPage() {
 
       <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
         <Card className="min-w-0 p-5">
-          <p className="text-xs font-medium uppercase tracking-wide text-faint">Email</p>
-          <a
-            href={`mailto:${CONTACT_EMAIL}`}
-            className="mt-2 block break-words font-medium text-ink underline underline-offset-2 hover:text-sand-700"
-          >
-            {CONTACT_EMAIL}
-          </a>
-          <p className="mt-2 text-sm text-subtle">
-            For orders, sizing, returns and general questions.
-          </p>
-        </Card>
-
-        <Card className="min-w-0 p-5">
           <p className="text-xs font-medium uppercase tracking-wide text-faint">Phone</p>
           <a
-            href={phoneHref}
-            className="mt-2 block break-words font-medium text-ink underline underline-offset-2 hover:text-sand-700"
+            href={STORE_PHONE_HREF}
+            className="mt-2 block break-words font-medium text-ink underline underline-offset-2 hover:text-brand"
           >
-            {CONTACT_PHONE}
+            {STORE_PHONE_DISPLAY}
           </a>
-          <p className="mt-2 text-sm text-subtle">Call us and we will help you place or track an order.</p>
+          <p className="mt-2 text-sm text-subtle">
+            Call us and we will help you place or track an order.
+          </p>
         </Card>
 
         <Card className="min-w-0 p-5">
           <p className="text-xs font-medium uppercase tracking-wide text-faint">WhatsApp</p>
           <a
-            href={whatsappHref}
+            href={WHATSAPP_HREF}
             target="_blank"
             rel="noreferrer"
-            className="mt-2 block break-words font-medium text-ink underline underline-offset-2 hover:text-sand-700"
+            className="mt-2 block break-words font-medium text-ink underline underline-offset-2 hover:text-brand"
           >
-            {WHATSAPP_NUMBER}
+            {STORE_PHONE_DISPLAY}
           </a>
           <p className="mt-2 text-sm text-subtle">Send a quick message on WhatsApp.</p>
         </Card>
+
+        <Card className="min-w-0 p-5">
+          <p className="text-xs font-medium uppercase tracking-wide text-faint">Address</p>
+          <p className="mt-2 break-words font-medium text-ink">{STORE_LOCATION}</p>
+          <p className="mt-2 text-sm text-subtle">{STORE_DELIVERY}</p>
+        </Card>
+
+        {STORE_EMAIL && (
+          <Card className="min-w-0 p-5">
+            <p className="text-xs font-medium uppercase tracking-wide text-faint">Email</p>
+            <a
+              href={`mailto:${STORE_EMAIL}`}
+              className="mt-2 block break-words font-medium text-ink underline underline-offset-2 hover:text-brand"
+            >
+              {STORE_EMAIL}
+            </a>
+            <p className="mt-2 text-sm text-subtle">
+              For orders, sizing, returns and general questions.
+            </p>
+          </Card>
+        )}
       </div>
 
       <Card className="mt-4 p-5 sm:p-6">

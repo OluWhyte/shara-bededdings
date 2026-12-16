@@ -118,7 +118,9 @@ export default function AdminOrdersPage() {
                     {order.phone ? ` · ${order.phone}` : ''}
                   </p>
                 </div>
-                <p className="shrink-0 font-semibold">{formatPrice(order.total)}</p>
+                <p className="shrink-0 font-semibold">
+                  {formatPrice(order.total, order.currency)}
+                </p>
               </div>
 
               <ul className="mt-3 divide-y divide-sand-100 text-sm">
@@ -128,11 +130,16 @@ export default function AdminOrdersPage() {
                       {item.products?.name ?? 'Product no longer available'} × {item.quantity}
                     </span>
                     <span className="shrink-0">
-                      {formatPrice(toNumber(item.price) * item.quantity)}
+                      {formatPrice(toNumber(item.price) * item.quantity, order.currency)}
                     </span>
                   </li>
                 ))}
               </ul>
+
+              <div className="mt-2 flex justify-between gap-4 text-sm">
+                <span className="text-muted">Delivery fee</span>
+                <span>{formatPrice(order.delivery_fee, order.currency)}</span>
+              </div>
 
               {order.notes && (
                 <p className="mt-2 break-words text-sm text-subtle">Notes: {order.notes}</p>

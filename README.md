@@ -113,7 +113,7 @@ totals/status/payment_status, and only `authenticated` may execute it.
 
 ## Custom Backend API (server.js)
 
-**31 API Endpoints.** The Access column shows `public`, `signed-in` or `admin`.
+**32 API Endpoints.** The Access column shows `public`, `signed-in` or `admin`.
 
 | Endpoint | Auth | Description |
 |----------|------|-------------|
@@ -136,7 +136,8 @@ totals/status/payment_status, and only `authenticated` may execute it.
 | `POST /api/orders` | `signed-in` | Create order atomically via `create_order` (server prices, stock, totals) |
 | `GET /api/orders` | `signed-in` | Own order history |
 | `GET /api/orders/:userId` | `signed-in` | Own orders (admin: anyone's) |
-| `POST /api/reviews` | `signed-in` | Submit a review |
+| `GET /api/products/:productId/review-eligibility` | `signed-in` | `{ can_review, has_open_order }` for the product page's review form |
+| `POST /api/reviews` | `signed-in` | Submit a review (requires a delivered order for that product) |
 
 `GET /api/products` returns `{ items, total, page, page_size, total_pages, facets }`.
 `facets` lists the available filter values plus the price range, stock count and
@@ -182,7 +183,7 @@ displayed photo when a shopper clicks a colour.
 - Atomic checkout with stock decrement and order history
 - Payment status tracking (no payment provider wired yet — orders start as
   `pending`, admin updates them)
-- Review system with server-derived verified-purchase badge
+- Purchase-gated reviews with a server-derived verified-purchase badge: the review form only appears for customers whose order for the item has been delivered, and `POST /api/reviews` rejects anyone else with `403`
 - Size guides and material care info
 - Admin-editable landing page (hero video/image + copy, banner, headings, video CTA)
 - Admin-editable delivery fee and optional free-delivery threshold per currency (`/admin/delivery`)
@@ -195,7 +196,7 @@ displayed photo when a shopper clicks a colour.
 |---|---|
 | `src/pages/_app.tsx` | Shell: `<AuthProvider>`, landing content provider, editable hero, `Nav`, shared footer, WhatsApp CTA |
 | `src/pages/index.tsx` | Shop: search, category chips, editable banner/video/headings, product grid (public API) |
-| `src/pages/product/[slug].tsx` | Detail: gallery, attributes, colour swatches, stock, reviews + review form, add-to-cart |
+| `src/pages/product/[slug].tsx` | Detail: gallery, attributes (only the ones filled in), colour swatches, stock, reviews, add-to-cart, and a review form that appears after a delivered order |
 | `src/components/ProductCard.tsx` | Product card with clickable colour swatches that swap the displayed photo |
 | `src/components/BrandLogo.tsx` | Shared brand logo image used in the Nav, footer and admin chrome |
 | `src/components/Footer.tsx` | Storefront footer: shop/help links, address, call and WhatsApp links |
@@ -207,7 +208,7 @@ displayed photo when a shopper clicks a colour.
 | `src/pages/orders.tsx` | Order history with status, line items, totals and address |
 | `src/pages/admin/login.tsx` | Dedicated admin sign-in (`/admin/login`); rejects non-admin accounts |
 | `src/pages/admin/dashboard.tsx` | Admin overview (`/admin/dashboard`): stats, recent orders, low stock, quick actions |
-| `src/pages/admin/products.tsx` | Admin products (`/admin/products`): product CRUD, gallery upload/delete, colour swatches tagged to photos |
+| `src/pages/admin/products.tsx` | Admin products (`/admin/products`): product CRUD. The form shows only the card/homepage essentials (name, category, short description, price, stock, photo, visibility); size, colour, material, care, full description, slug, brand, SKU, gallery photos, colour swatches and homepage carousels are folded into a collapsed "More details for the product page" section and are all optional |
 | `src/pages/admin/orders.tsx` | Admin orders (`/admin/orders`): order + payment status updates |
 | `src/pages/admin/landing.tsx` | Admin landing editor (`/admin/landing`): hero, banner, headings, video CTA + image uploads |
 | `src/pages/admin/delivery.tsx` | Admin delivery settings (`/admin/delivery`): fee and free-delivery threshold per currency |
@@ -542,7 +543,7 @@ Atomic checkout with stock checks and decrement
 Order history for customers, order management for admins (`/admin/dashboard`)  
 Admin UI for products, gallery photos, homepage placements/visibility, order statuses, delivery fees and the landing page  
 Size guide and material care pages  
-Product reviews with server-derived verified-purchase badge  
+Product reviews gated to customers with a delivered order, with the verified-purchase badge derived server-side  
 Category-based product organization  
 Full API for frontend consumption  
 Unit tests for API helpers and SQL invariants (`npm test`)  

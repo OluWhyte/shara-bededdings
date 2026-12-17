@@ -43,6 +43,11 @@ export default function ProductPage() {
   const [reviewSubmitting, setReviewSubmitting] = useState(false);
   const [reviewMessage, setReviewMessage] = useState<string | null>(null);
   const [reviewError, setReviewError] = useState<string | null>(null);
+  // Reviews are for customers who received the item. The form only appears once
+  // the API confirms a delivered order; until then the section stays read-only.
+  const [reviewEligibility, setReviewEligibility] = useState<
+    'eligible' | 'pending' | 'ineligible'
+  >('ineligible');
 
   const loadReviews = useCallback(async (productId: string) => {
     try {
@@ -91,6 +96,34 @@ export default function ProductPage() {
       active = false;
     };
   }, [slug, loadReviews]);
+
+  // Asked separately from the product load because it depends on who is signed
+  // in: the session can arrive after the product has rendered.
+  useEffect(() => {
+    if (!user || !product) {
+      setReviewEligibility('ineligible');
+      return;
+    }
+    let active = true;
+    setReviewEligibility('ineligible');
+    void (async () => {
+      try {
+        const result = await authedFetch<{ can_review: boolean; has_open_order: boolean }>(
+          `/api/products/${encodeURIComponent(product.id)}/review-eligibility`
+        );
+        if (!active) return;
+        setReviewEligibility(
+          result.can_review ? 'eligible' : result.has_open_order ? 'pending' : 'ineligible'
+        );
+      } catch {
+        // Eligibility is a nicety: if it cannot be checked, keep the form hidden
+        // rather than offer one the API will reject.
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [user, product, authedFetch]);
 
   const addToCart = useCallback(async () => {
     if (!product) return;
@@ -177,6 +210,8 @@ export default function ProductPage() {
     )
   );
   const colorVariants = normalizeColorVariants(product.color_variants);
+  // Auto-filled fields the admin left blank simply have no row to show.
+  const blurb = product.description || product.short_description;
   const selectedVariant = selectedColor
     ? colorVariants.find((variant) => variant.name === selectedColor) ?? null
     : null;
@@ -223,9 +258,11 @@ export default function ProductPage() {
       </div>
       <div>
         {/* Brand is intentionally not shown on the product page; category only. */}
-        <p className="text-xs uppercase tracking-wide text-faint">
-          {product.categories?.name}
-        </p>
+        {product.categories?.name && (
+          <p className="text-xs uppercase tracking-wide text-faint">
+            {product.categories.name}
+          </p>
+        )}
         <h1 className="mt-2 break-words text-2xl font-semibold tracking-tight sm:text-3xl">
           {product.name}
         </h1>
@@ -255,9 +292,7 @@ export default function ProductPage() {
           />
         )}
 
-        <p className="mt-4 break-words text-muted">
-          {product.description || product.short_description}
-        </p>
+        {blurb && <p className="mt-4 break-words text-muted">{blurb}</p>}
 
         <dl className="mt-6 grid grid-cols-1 gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
           {[
@@ -351,7 +386,7 @@ export default function ProductPage() {
           </ul>
         )}
 
-        {user ? (
+        {reviewEligibility === 'eligible' ? (
           <Card
             as="form"
             onSubmit={(event) => void submitReview(event)}
@@ -409,16 +444,13 @@ export default function ProductPage() {
               {reviewSubmitting ? 'Posting…' : 'Post review'}
             </Button>
             <p className="text-xs text-faint">
-              The &ldquo;Verified purchase&rdquo; badge is added automatically once you have a
-              delivered order for this product.
+              Your review will be marked as a verified purchase.
             </p>
           </Card>
-        ) : configured ? (
+        ) : reviewEligibility === 'pending' ? (
           <p className="mt-6 text-sm text-subtle">
-            <Link href={`/login?next=/product/${product.slug}`} className="font-medium text-ink underline">
-              Sign in
-            </Link>{' '}
-            to write a review.
+            Your order for this item is on the way — you can write a review once it has been
+            delivered.
           </p>
         ) : null}
       </section>

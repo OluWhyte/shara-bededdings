@@ -22,6 +22,27 @@ import {
 } from '@/lib/api';
 import { DEFAULT_LANDING_CONTENT, useLandingContent } from '@/lib/landing';
 
+function homepageErrorMessage(reason: unknown, fallback: string): string {
+  return reason instanceof ApiError ? reason.message : fallback;
+}
+
+/**
+ * The homepage is assembled from several public endpoints. Retry transient
+ * network/5xx failures once so a cold API start does not leave the storefront
+ * empty on first paint.
+ */
+async function fetchHomepage<T>(path: string): Promise<T> {
+  try {
+    return await apiFetch<T>(path);
+  } catch (caught) {
+    const transient =
+      caught instanceof ApiError && (caught.status === 0 || caught.status >= 500);
+    if (!transient) throw caught;
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    return apiFetch<T>(path);
+  }
+}
+
 export default function HomePage() {
   const router = useRouter();
   const { content } = useLandingContent();
@@ -31,6 +52,7 @@ export default function HomePage() {
   const [secondProducts, setSecondProducts] = useState<Product[]>([]);
   const [thirdProducts, setThirdProducts] = useState<Product[]>([]);
   const [shopTheLookProducts, setShopTheLookProducts] = useState<Product[]>([]);
+  const [mainProducts, setMainProducts] = useState<Product[]>([]);
   const [deliverySettings, setDeliverySettings] = useState<DeliverySettings>(
     DEFAULT_DELIVERY_SETTINGS
   );
@@ -60,34 +82,58 @@ export default function HomePage() {
       setLoading(true);
       setError(null);
       try {
-        const [nextCategories, response, nextDeliverySettings] = await Promise.all([
-          apiFetch<Category[]>('/api/categories'),
-          apiFetch<ProductListResponse>('/api/products?show_on_homepage=true&limit=100'),
-          apiFetch<DeliverySettings>('/api/delivery-settings').catch(
-            () => DEFAULT_DELIVERY_SETTINGS
-          )
+        // Load sections independently: a failure in one endpoint must not hide
+        // the sections that did load.
+        const [categoriesResult, productsResult, deliveryResult] = await Promise.allSettled([
+          fetchHomepage<Category[]>('/api/categories'),
+          fetchHomepage<ProductListResponse>('/api/products?show_on_homepage=true&limit=100'),
+          fetchHomepage<DeliverySettings>('/api/delivery-settings')
         ]);
         if (!active) return;
 
-        setCategories(nextCategories);
-        setDeliverySettings(nextDeliverySettings);
-        const homepageProducts = response.items;
-        setFeaturedProducts(
-          homepageProducts
+        const failures: string[] = [];
+
+        if (categoriesResult.status === 'fulfilled') {
+          setCategories(categoriesResult.value);
+        } else {
+          failures.push(
+            homepageErrorMessage(categoriesResult.reason, 'Could not load categories.')
+          );
+        }
+
+        if (productsResult.status === 'fulfilled') {
+          const homepageProducts = productsResult.value.items;
+          const featured = homepageProducts
             .filter((product) => (product.homepage_sections ?? []).includes('best_of_sale'))
-            .slice(0, 8)
-        );
-        setSecondProducts(homepageProducts.slice(0, 8));
-        setThirdProducts(
-          homepageProducts
+            .slice(0, 8);
+          const arrivals = homepageProducts.slice(0, 8);
+          const trending = homepageProducts
             .filter((product) => (product.homepage_sections ?? []).includes('new_trending'))
-            .slice(0, 8)
-        );
-        setShopTheLookProducts(
-          homepageProducts
+            .slice(0, 8);
+          const shopTheLook = homepageProducts
             .filter((product) => (product.homepage_sections ?? []).includes('shop_the_look'))
-            .slice(0, 8)
-        );
+            .slice(0, 8);
+          const shownIds = new Set(
+            [...featured, ...arrivals, ...trending, ...shopTheLook].map((product) => product.id)
+          );
+
+          setFeaturedProducts(featured);
+          setSecondProducts(arrivals);
+          setThirdProducts(trending);
+          setShopTheLookProducts(shopTheLook);
+          setMainProducts(
+            homepageProducts.filter((product) => !shownIds.has(product.id)).slice(0, 9)
+          );
+        } else {
+          failures.push(homepageErrorMessage(productsResult.reason, 'Could not load products.'));
+        }
+
+        if (deliveryResult.status === 'fulfilled') {
+          setDeliverySettings(deliveryResult.value);
+        }
+
+        const uniqueFailures = [...new Set(failures)];
+        setError(uniqueFailures.length > 0 ? uniqueFailures.join(' ') : null);
       } catch (caught) {
         if (!active) return;
         setError(caught instanceof ApiError ? caught.message : 'Could not load the catalogue.');
@@ -373,7 +419,7 @@ export default function HomePage() {
                 'duvets-covers':    'https://images.unsplash.com/photo-1629140727571-9b5c6f6267b4?w=400&h=400&fit=crop',
                 'pillows':          'https://images.unsplash.com/photo-1584100936595-c0654b55a2e2?w=400&h=400&fit=crop',
                 'pillowcases':      'https://images.unsplash.com/photo-1567016432779-094069958ea5?w=400&h=400&fit=crop',
-                'towels':           'https://images.unsplash.com/photo-1620912189860-62d975f4f1c0?w=400&h=400&fit=crop',
+                'towels':           'https://images.unsplash.com/photo-1638232928539-6e91c47ddec5?w=400&h=400&fit=crop',
                 'throws-blankets':  'https://images.unsplash.com/photo-1558618666-fcd25c85cd64?w=400&h=400&fit=crop',
                 'interior-decor':   'https://images.unsplash.com/photo-1555041469-a586c61ea9bc?w=400&h=400&fit=crop',
               };
@@ -648,6 +694,39 @@ export default function HomePage() {
           />
         </video>
       </div>
+
+      {/* ── Main product grid ── */}
+      {!loading && mainProducts.length > 0 && (
+        <section aria-label="More products from Shara" className="mb-10">
+          <h2 className="mb-4 text-lg font-semibold tracking-tight text-ink">More</h2>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-6 lg:grid-cols-3">
+            {mainProducts.map((product) => (
+              <ProductCard key={product.id} product={product} />
+            ))}
+          </div>
+          <div className="mt-8 flex justify-center">
+            <Link
+              href="/products"
+              className="inline-flex items-center gap-2 rounded-full border border-[#5a1a2a]/40 px-6 py-2.5 text-sm font-semibold text-[#5a1a2a] transition-colors hover:bg-[#5a1a2a] hover:text-white"
+            >
+              View More Products
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4" aria-hidden>
+                <path d="M5 12h14M12 5l7 7-7 7" />
+              </svg>
+            </Link>
+          </div>
+        </section>
+      )}
+      {loading && (
+        <section aria-label="More products from Shara" className="mb-10">
+          <div className="mb-4 h-6 w-36 rounded-chip bg-canvas" />
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-6 lg:grid-cols-3">
+            {[0, 1, 2, 3, 4, 5, 6, 7, 8].map((k) => (
+              <ProductCardSkeleton key={k} />
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* ── Why Shara Beddings ── */}
       <section className="mb-10 -mx-4 sm:-mx-6 lg:-mx-10 bg-[#5a1a2a]/8 px-6 py-12 text-center sm:px-10 sm:py-16">

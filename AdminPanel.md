@@ -20,11 +20,16 @@ The admin functionality has two layers:
     dark admin header (admin badge, storefront link, account email, sign out)
     and a side navigation (`Overview`, `Products`, `Orders`, `Delivery fee`,
     `Landing page`).
-  - **`/admin/products`** — product create / edit / delete, hero and gallery
-    photo uploads, gallery photo removal, available colour swatches tagged to
-    product photos, a **Show on homepage** checkbox (also on every row in the
-    product list), and **Homepage placement** checkboxes for Best of Sale, New &
-    Trending and Shop the Look.
+  - **`/admin/products`** — product create / edit / delete. The form shows only
+    what a product card and the homepage need (name, category, short
+    description, price, old price, stock, main photo, active/show-on-homepage).
+    Size, colour, material, thread count, pattern, care instructions, full
+    description, slug, brand, SKU, gallery photos, available colour swatches
+    tagged to product photos and the **Homepage placement** checkboxes (Best of
+    Sale, New & Trending, Shop the Look) are folded into a collapsed **More
+    details for the product page (optional)** section — every field in it can
+    be left blank, and blank fields are simply not shown on the storefront. The
+    product list still has a **Show on homepage** checkbox on every row.
   - **`/admin/orders`** — order status and payment status updates, including the
     delivery fee captured with each order.
   - **`/admin/delivery`** — edit the delivery fee and optional free-delivery
@@ -90,18 +95,18 @@ bucket with the admin's own JWT and are recorded in `product_images`.
 | `category_id` | uuid | no | from `GET /api/categories`; empty clears it |
 | `brand` | string | yes | |
 | `sku` | string | no | unique when present |
-| `description` | string | yes | |
+| `description` | string | no | |
 | `short_description` | string | no | |
 | `material` | string | no | |
 | `thread_count` | int | no | |
-| `size` | string | yes | |
-| `color` | string | yes | |
+| `size` | string | no | |
+| `color` | string | no | |
 | `color_variants` | JSON string | no | up to 8 colour options, e.g. `[{"name":"White","hex":"#ffffff","image_ref":"hero"}]`. Tag a colour to `hero`, `gallery:<uuid>`, `new-gallery:<index>`, or pass a direct `image_url`. References are resolved to final photo URLs in `products.color_variants`. |
 | `pattern` | string | no | |
 | `price` | number | yes | ≥ 0 |
 | `currency` | string | no | `NGN` (default) or `USD`; stored on the product and used for display, cart and order totals |
-| `compare_at_price` | number | no | ≥ 0 |
-| `stock_quantity` | int | no | defaults to `0` |
+| `compare_at_price` | number | no | ≥ 0; the old price, shown crossed out with a `% off` badge only when higher than `price` |
+| `stock_quantity` | int | no | defaults to `0`; units on hand — `0` shows the product as sold out and blocks checkout |
 | `low_stock_threshold` | int | no | defaults to the column value |
 | `is_active` | boolean | no | accepts `true`/`false` or `"true"`/`"false"` |
 | `is_featured` | boolean | no | accepts `true`/`false` or `"true"`/`"false"` |
@@ -110,6 +115,23 @@ bucket with the admin's own JWT and are recorded in `product_images`.
 | `care_instructions` | string | no | |
 | `image` | file | no | hero photo, ≤ 4 MB. Saved to `products.image_url` and mirrored into `product_images` as `is_primary = true` |
 | `images` | files | no | up to 6 gallery photos appended to `product_images` |
+
+Only `name`, `slug`, `brand` and `price` are required — the admin form fills the
+slug from the name and defaults the brand to `Shara`, so in practice the admin
+types a name and a price. Empty optional strings are stored as `NULL`, and the
+storefront omits any product-page attribute (size, colour, material, thread
+count, pattern, care) the admin left blank.
+
+```bash
+# Minimal product: name + price (+ the defaults the form sends)
+curl -X POST http://localhost:3001/api/admin/products \
+  -H "Authorization: Bearer $TOKEN" \
+  -F 'name=Linen Sheet Set Double' \
+  -F 'slug=linen-sheet-set-double' \
+  -F 'brand=Shara' \
+  -F 'price=85000' \
+  -F 'image=@/path/to/sheet.jpg'
+```
 
 ```bash
 TOKEN='<admin access token>'

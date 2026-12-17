@@ -24,6 +24,7 @@ const {
   withDeliverySettings,
   storagePathFromPublicUrl,
   summarizeRatings,
+  summarizeReviewEligibility,
   DEFAULT_LANDING_CONTENT,
   DEFAULT_DELIVERY_SETTINGS
 } = app.helpers;
@@ -521,6 +522,29 @@ test('summarizeRatings returns the average score and reviewer count per product'
   );
   assert.deepEqual(summarizeRatings([]), {});
   assert.deepEqual(summarizeRatings(null), {});
+});
+
+test('summarizeReviewEligibility only allows reviews after a delivered order', () => {
+  // Nothing bought yet: no form and no "on the way" note.
+  assert.deepEqual(summarizeReviewEligibility([]), { can_review: false, has_open_order: false });
+  assert.deepEqual(summarizeReviewEligibility(null), {
+    can_review: false,
+    has_open_order: false
+  });
+  // Paid and still moving: the product page explains the wait instead of a form.
+  assert.deepEqual(summarizeReviewEligibility([{ status: 'processing' }]), {
+    can_review: false,
+    has_open_order: true
+  });
+  assert.deepEqual(summarizeReviewEligibility([{ status: 'shipped' }]), {
+    can_review: false,
+    has_open_order: true
+  });
+  // Delivered once is enough, even alongside an order that is still open.
+  assert.deepEqual(
+    summarizeReviewEligibility([{ status: 'shipped' }, { status: 'delivered' }]),
+    { can_review: true, has_open_order: false }
+  );
 });
 
 test('parseLandingContentPayload trims text, preserves line breaks and validates fields', () => {

@@ -205,6 +205,24 @@ test('landing page content is a public-read, admin-write singleton', () => {
   );
 });
 
+test('product-page-only fields are optional for the admin', () => {
+  const start = schema.indexOf('create table if not exists public.products');
+  const end = schema.indexOf('-- Curated homepage carousel placements', start);
+  assert.ok(start !== -1 && end > start, 'products table definition not found');
+  const productsTable = schema.slice(start, end);
+  // A product card only needs name/price/photo, so blanks stay blank instead of
+  // forcing the admin to invent a size, colour or description.
+  assert.match(productsTable, /description text,/);
+  assert.match(productsTable, /size text,/);
+  assert.match(productsTable, /color text,/);
+  assert.doesNotMatch(productsTable, /description text not null/i);
+  assert.doesNotMatch(productsTable, /size text not null/i);
+  assert.doesNotMatch(productsTable, /color text not null/i);
+  assert.match(schema, /alter table public\.products alter column description drop not null;/i);
+  assert.match(schema, /alter table public\.products alter column size drop not null;/i);
+  assert.match(schema, /alter table public\.products alter column color drop not null;/i);
+});
+
 test('reviews derive verified_purchase and reviewer_name server-side', () => {
   assert.match(schema, /create or replace function public\.reviews_enforce_server_fields\(\)/i);
   assert.match(schema, /new\.verified_purchase := exists/i);

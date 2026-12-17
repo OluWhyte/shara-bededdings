@@ -180,6 +180,16 @@ function formFromProduct(product: Product): ProductForm {
   };
 }
 
+// The slug only feeds the product URL (and the photo path). It is derived from
+// the name so the admin never has to think about it, but it stays editable.
+function slugifyProductName(name: string): string {
+  return name
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
 function homepageSectionLabels(sections: HomepageSection[] | undefined): string {
   return (sections ?? [])
     .map(
@@ -235,6 +245,20 @@ export default function AdminProductsPage() {
 
   function updateForm<K extends keyof ProductForm>(key: K, value: ProductForm[K]) {
     setForm((current) => ({ ...current, [key]: value }));
+  }
+
+  // Typing a name fills the slug until the admin edits the slug themselves.
+  // Existing products keep their slug so links never break while editing.
+  function updateName(name: string) {
+    setForm((current) => {
+      const autoSlug =
+        current.slug === '' || current.slug === slugifyProductName(current.name);
+      return {
+        ...current,
+        name,
+        slug: editingId || !autoSlug ? current.slug : slugifyProductName(name)
+      };
+    });
   }
 
   function startCreate() {
@@ -326,9 +350,11 @@ export default function AdminProductsPage() {
       const data = new FormData();
       const fields: Array<[string, string]> = [
         ['name', form.name.trim()],
-        ['slug', form.slug.trim()],
+        // Slug and brand live in the optional section but the API needs both, so
+        // fall back to the derived slug and the house brand.
+        ['slug', form.slug.trim() || slugifyProductName(form.name)],
         ['category_id', form.category_id],
-        ['brand', form.brand.trim()],
+        ['brand', form.brand.trim() || 'Shara'],
         ['sku', form.sku.trim()],
         ['description', form.description.trim()],
         ['short_description', form.short_description.trim()],
@@ -511,14 +537,16 @@ export default function AdminProductsPage() {
                   </Button>
                 </div>
 
+          {/* ── Essentials: only what a product card and the homepage show ── */}
           <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
             <label className={fieldLabelClass}>
               Name *
-              <Input required value={form.name} onChange={(e) => updateForm('name', e.target.value)} />
-            </label>
-            <label className={fieldLabelClass}>
-              Slug *
-              <Input required value={form.slug} onChange={(e) => updateForm('slug', e.target.value)} placeholder="egyptian-cotton-sheet-set" />
+              <Input
+                required
+                value={form.name}
+                onChange={(e) => updateName(e.target.value)}
+                placeholder="Egyptian cotton sheet set"
+              />
             </label>
             <label className={fieldLabelClass}>
               Category
@@ -529,107 +557,87 @@ export default function AdminProductsPage() {
                 ))}
               </Select>
             </label>
-            <label className={fieldLabelClass}>
-              Brand *
-              <Input required value={form.brand} onChange={(e) => updateForm('brand', e.target.value)} />
-            </label>
-            <label className={fieldLabelClass}>
-              SKU
-              <Input value={form.sku} onChange={(e) => updateForm('sku', e.target.value)} />
-            </label>
-            <label className={fieldLabelClass}>
-              Size *
-              <Input required value={form.size} onChange={(e) => updateForm('size', e.target.value)} placeholder="Queen" />
-            </label>
-            <label className={fieldLabelClass}>
-              Colour *
-              <Input required value={form.color} onChange={(e) => updateForm('color', e.target.value)} placeholder="Ivory" />
-            </label>
-            <label className={fieldLabelClass}>
-              Material (optional)
-              <Input
-                list="product-material-options"
-                value={form.material}
-                onChange={(e) => updateForm('material', e.target.value)}
-                placeholder="e.g. Egyptian cotton"
-              />
-              <datalist id="product-material-options">
-                {materialOptions.map((material) => (
-                  <option key={material} value={material} />
-                ))}
-              </datalist>
-              <span className="mt-1 block text-xs text-faint">
-                Type any material, or leave it blank. Suggestions come from existing products.
-              </span>
-            </label>
-            <label className={fieldLabelClass}>
-              Thread count
-              <Input type="number" min={0} value={form.thread_count} onChange={(e) => updateForm('thread_count', e.target.value)} />
-            </label>
-            <label className={fieldLabelClass}>
-              Pattern
-              <Input value={form.pattern} onChange={(e) => updateForm('pattern', e.target.value)} placeholder="Sateen" />
-            </label>
-            <label className={fieldLabelClass}>
-              Currency *
-              <Select
-                value={form.currency}
-                onChange={(e) => updateForm('currency', normalizeCurrency(e.target.value))}
-              >
-                {CURRENCY_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </Select>
-              <span className="mt-1 block text-xs text-faint">
-                Stored with the product. Prices show in this currency on the storefront.
-              </span>
-            </label>
-            <label className={fieldLabelClass}>
-              Price ({currencySymbol(form.currency)}) *
-              <Input
-                required
-                type="number"
-                min={0}
-                step="0.01"
-                inputMode="decimal"
-                placeholder="0.00"
-                value={form.price}
-                onChange={(e) => updateForm('price', e.target.value)}
-              />
-            </label>
-            <label className={fieldLabelClass}>
-              Compare-at price ({currencySymbol(form.currency)})
-              <Input
-                type="number"
-                min={0}
-                step="0.01"
-                inputMode="decimal"
-                placeholder="0.00"
-                value={form.compare_at_price}
-                onChange={(e) => updateForm('compare_at_price', e.target.value)}
-              />
-            </label>
-            <label className={fieldLabelClass}>
-              Stock quantity
-              <Input type="number" min={0} value={form.stock_quantity} onChange={(e) => updateForm('stock_quantity', e.target.value)} />
-            </label>
-            <label className={fieldLabelClass}>
-              Low stock threshold
-              <Input type="number" min={0} value={form.low_stock_threshold} onChange={(e) => updateForm('low_stock_threshold', e.target.value)} />
-            </label>
             <label className={`${fieldLabelClass} sm:col-span-2`}>
               Short description
-              <Input value={form.short_description} onChange={(e) => updateForm('short_description', e.target.value)} />
+              <Input
+                value={form.short_description}
+                onChange={(e) => updateForm('short_description', e.target.value)}
+                placeholder="One line shown under the product name on cards"
+              />
             </label>
-            <label className={`${fieldLabelClass} sm:col-span-2`}>
-              Description *
-              <Textarea required rows={3} value={form.description} onChange={(e) => updateForm('description', e.target.value)} />
-            </label>
-            <label className={`${fieldLabelClass} sm:col-span-2`}>
-              Care instructions
-              <Textarea rows={2} value={form.care_instructions} onChange={(e) => updateForm('care_instructions', e.target.value)} />
+            <div className="grid grid-cols-2 gap-4 sm:col-span-2 sm:grid-cols-4">
+              <label className={fieldLabelClass}>
+                Currency *
+                <Select
+                  value={form.currency}
+                  onChange={(e) => updateForm('currency', normalizeCurrency(e.target.value))}
+                >
+                  {CURRENCY_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+              <label className={fieldLabelClass}>
+                Price ({currencySymbol(form.currency)}) *
+                <Input
+                  required
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  inputMode="decimal"
+                  placeholder="0.00"
+                  value={form.price}
+                  onChange={(e) => updateForm('price', e.target.value)}
+                />
+              </label>
+              <label className={fieldLabelClass}>
+                Old price ({currencySymbol(form.currency)})
+                <Input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  inputMode="decimal"
+                  placeholder="0.00"
+                  value={form.compare_at_price}
+                  onChange={(e) => updateForm('compare_at_price', e.target.value)}
+                />
+                <span className="mt-1 block text-xs font-normal text-faint">
+                  Leave blank if not on sale. Shown crossed out when higher than Price.
+                </span>
+              </label>
+              <label className={fieldLabelClass}>
+                Stock
+                <Input
+                  type="number"
+                  min={0}
+                  value={form.stock_quantity}
+                  onChange={(e) => updateForm('stock_quantity', e.target.value)}
+                />
+              </label>
+            </div>
+            <label className={fieldLabelClass}>
+              {editingId ? 'Replace main photo' : 'Main photo'}
+              <div className={`relative mt-1 flex flex-col items-center justify-center gap-2 rounded-control border-2 border-dashed p-6 text-center transition-colors cursor-pointer ${imageFile ? 'border-ink bg-canvas' : 'border-line-strong hover:border-ink hover:bg-canvas'}`}>
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="absolute inset-0 cursor-pointer opacity-0"
+                  onChange={(e) => setImageFile(e.target.files?.[0] ?? null)}
+                />
+                {heroPreviewUrl ? (
+                  <img src={heroPreviewUrl} alt="Main photo preview" className="mx-auto mb-2 h-24 w-24 rounded-control object-cover" />
+                ) : (
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" className="h-10 w-10 text-faint" aria-hidden>
+                    <rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" />
+                  </svg>
+                )}
+                <p className="text-sm font-medium text-ink">
+                  {imageFile ? imageFile.name : 'Click or drag to upload main photo'}
+                </p>
+                <p className="text-xs text-faint">PNG, JPG, WebP — up to 4 MB. This is the image shown on product cards.</p>
+              </div>
             </label>
           </div>
           <div className="mt-4 flex flex-wrap gap-6">
@@ -644,211 +652,285 @@ export default function AdminProductsPage() {
               />
               Show on homepage
             </label>
-            <label className="flex items-center gap-2 text-sm">
-              <Checkbox checked={form.is_featured} onChange={(e) => updateForm('is_featured', e.target.checked)} />
-              Featured
-            </label>
           </div>
           <p className="mt-2 text-xs text-faint">
             Untick &ldquo;Show on homepage&rdquo; to hide this product from all homepage sections and
             the homepage product grid. It stays active in categories and on its product page.
           </p>
-
-          <div className="mt-4 rounded-control border border-line p-3">
-            <p className="text-sm font-medium text-label">Homepage placement</p>
-            <p className="mt-1 text-xs text-faint">
-              Pick the curated carousels that should include this product (up to 8 shown per
-              carousel). &ldquo;New arrivals&rdquo; and the main product grid are automatic. Category
-              browsing is unchanged.
-            </p>
-            <div className="mt-3 flex flex-wrap gap-6">
-              {HOMEPAGE_SECTION_OPTIONS.map((option) => (
-                <label key={option.key} className="flex items-center gap-2 text-sm">
-                  <Checkbox
-                    checked={form.homepage_sections.includes(option.key)}
-                    onChange={(e) => toggleHomepageSection(option.key, e.target.checked)}
+          {/* ── Deep details: only shown on the product page. All optional. ── */}
+          <details className="mt-5 rounded-control border border-line">
+            <summary className="cursor-pointer select-none px-3 py-3 text-sm font-medium text-label">
+              More details for the product page (optional)
+              <span className="mt-1 block text-xs font-normal text-faint">
+                Size, colour, material, care instructions, full description, brand, SKU, slug,
+                gallery photos, colour swatches and homepage carousels. Anything left blank is
+                simply not shown on the storefront.
+              </span>
+            </summary>
+            <div className="border-t border-line px-3 pb-4 pt-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <label className={`${fieldLabelClass} sm:col-span-2`}>
+                  Full description
+                  <Textarea
+                    rows={3}
+                    value={form.description}
+                    onChange={(e) => updateForm('description', e.target.value)}
+                    placeholder="Shown on the product page"
                   />
-                  {option.label}
                 </label>
-              ))}
-            </div>
-          </div>
-
-          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <label className={fieldLabelClass}>
-              {editingId ? 'Replace hero photo' : 'Hero photo'}
-              <FileInput accept="image/*" onChange={(e) => setImageFile(e.target.files?.[0] ?? null)} />
-              <span className="mt-1 block text-xs text-faint">
-                Up to 4 MB. Becomes the product&apos;s main image.
-              </span>
-            </label>
-            <label className={fieldLabelClass}>
-              Gallery photos (up to 6)
-              <FileInput
-                accept="image/*"
-                multiple
-                onChange={(e) => setGalleryFiles(Array.from(e.target.files ?? []).slice(0, 6))}
-              />
-              <span className="mt-1 block text-xs text-faint">
-                Appended to the product gallery.
-              </span>
-            </label>
-          </div>
-
-          {editingProduct && (editingProduct.product_images ?? []).length > 0 && (
-            <div className="mt-4">
-              <p className="text-sm font-medium text-label">Current gallery</p>
-              <div className="mt-2 flex flex-wrap gap-3">
-                {(editingProduct.product_images ?? []).map((image) => (
-                  <figure key={image.id} className="w-28">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={image.url}
-                      alt={image.alt_text ?? editingProduct.name}
-                      className="aspect-square w-full rounded-control border border-line object-cover"
+                <label className={fieldLabelClass}>
+                  Size
+                  <Input value={form.size} onChange={(e) => updateForm('size', e.target.value)} placeholder="Queen" />
+                </label>
+                <label className={fieldLabelClass}>
+                  Colour
+                  <Input value={form.color} onChange={(e) => updateForm('color', e.target.value)} placeholder="Ivory" />
+                </label>
+                <label className={fieldLabelClass}>
+                  Material
+                  <Input
+                    list="product-material-options"
+                    value={form.material}
+                    onChange={(e) => updateForm('material', e.target.value)}
+                    placeholder="e.g. Egyptian cotton"
+                  />
+                  <datalist id="product-material-options">
+                    {materialOptions.map((material) => (
+                      <option key={material} value={material} />
+                    ))}
+                  </datalist>
+                  <span className="mt-1 block text-xs text-faint">
+                    Type any material, or leave it blank. Suggestions come from existing products.
+                  </span>
+                </label>
+                <label className={fieldLabelClass}>
+                  Thread count
+                  <Input type="number" min={0} value={form.thread_count} onChange={(e) => updateForm('thread_count', e.target.value)} />
+                </label>
+                <label className={fieldLabelClass}>
+                  Pattern
+                  <Input value={form.pattern} onChange={(e) => updateForm('pattern', e.target.value)} placeholder="Sateen" />
+                </label>
+                <label className={fieldLabelClass}>
+                  Low stock threshold
+                  <Input type="number" min={0} value={form.low_stock_threshold} onChange={(e) => updateForm('low_stock_threshold', e.target.value)} />
+                </label>
+                <label className={`${fieldLabelClass} sm:col-span-2`}>
+                  Care instructions
+                  <Textarea rows={2} value={form.care_instructions} onChange={(e) => updateForm('care_instructions', e.target.value)} />
+                </label>
+                <label className={fieldLabelClass}>
+                  Slug
+                  <Input
+                    value={form.slug}
+                    onChange={(e) => updateForm('slug', e.target.value)}
+                    placeholder="egyptian-cotton-sheet-set"
+                  />
+                  <span className="mt-1 block text-xs text-faint">
+                    The product URL. Filled from the name as you type.
+                  </span>
+                </label>
+                <label className={fieldLabelClass}>
+                  Brand
+                  <Input value={form.brand} onChange={(e) => updateForm('brand', e.target.value)} placeholder="Shara" />
+                </label>
+                <label className={fieldLabelClass}>
+                  SKU
+                  <Input value={form.sku} onChange={(e) => updateForm('sku', e.target.value)} />
+                </label>
+                <label className="flex items-center gap-2 text-sm sm:pt-6">
+                  <Checkbox checked={form.is_featured} onChange={(e) => updateForm('is_featured', e.target.checked)} />
+                  Featured
+                </label>
+              </div>
+              <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <label className={`${fieldLabelClass} sm:col-span-2`}>
+                  Gallery photos (up to 6)
+                  <div className={`relative mt-1 flex flex-col items-center justify-center gap-2 rounded-control border-2 border-dashed p-6 text-center transition-colors cursor-pointer ${galleryFiles.length > 0 ? 'border-ink bg-canvas' : 'border-line-strong hover:border-ink hover:bg-canvas'}`}>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      className="absolute inset-0 cursor-pointer opacity-0"
+                      onChange={(e) => setGalleryFiles(Array.from(e.target.files ?? []).slice(0, 6))}
                     />
-                    <Button
-                      variant="danger-ghost"
-                      size="inline-xs"
-                      onClick={() => void deleteImage(editingProduct.id, image.id)}
-                      className="mt-1 w-full"
-                    >
-                      Remove{image.is_primary ? ' (primary)' : ''}
-                    </Button>
-                  </figure>
-                ))}
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" className="h-8 w-8 text-faint" aria-hidden>
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" />
+                    </svg>
+                    <p className="text-sm font-medium text-ink">
+                      {galleryFiles.length > 0
+                        ? `${galleryFiles.length} file${galleryFiles.length > 1 ? 's' : ''} selected`
+                        : 'Click or drag to upload gallery photos'}
+                    </p>
+                    <p className="text-xs text-faint">Up to 6 photos. Shown on the product detail page.</p>
+                    {galleryFiles.length > 0 && (
+                      <div className="mt-2 flex flex-wrap justify-center gap-2">
+                        {newGalleryPreviews.map((url, i) => (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img key={i} src={url} alt={`Gallery ${i + 1}`} className="h-14 w-14 rounded-control object-cover ring-1 ring-line" />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </label>
               </div>
-            </div>
-          )}
-          <div className="mt-6 border-t border-line pt-4">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div>
-                <p className="text-sm font-medium text-label">Available colours</p>
-                <p className="mt-1 text-xs text-faint">
-                  Shown under the product on the landing page. Upload photos above, then tag each
-                  colour with a photo — shoppers click a swatch to swap the product image. Up to{' '}
-                  {MAX_COLOR_VARIANTS}.
-                </p>
-              </div>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={addColorVariant}
-                disabled={colorVariants.length >= MAX_COLOR_VARIANTS}
-              >
-                Add colour
-              </Button>
-            </div>
 
-            {colorVariants.length === 0 ? (
-              <p className="mt-3 text-sm text-faint">
-                No colour options yet. Add one to show a colour palette under this product.
-              </p>
-            ) : (
-              <div className="mt-3 space-y-3">
-                {colorVariants.map((variant, index) => {
-                  const selectedOption = colorImageOptions.find(
-                    (option) => option.ref === variant.imageRef
-                  );
-                  const previewUrl =
-                    variant.imageRef === ''
-                      ? colorImageOptions.find((option) => option.ref === 'hero')?.preview ?? null
-                      : selectedOption?.preview ??
-                        (variant.imageRef.startsWith('url:')
-                          ? variant.imageRef.slice('url:'.length)
-                          : null);
-                  const taggedLabel =
-                    variant.imageRef === ''
-                      ? 'Same as main photo (automatic)'
-                      : selectedOption?.label ?? 'Missing photo';
-                  const displayName = variant.name.trim() || 'colour';
-
-                  return (
-                    <div key={variant.key} className="rounded-control border border-line p-3">
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto] sm:items-end">
-                        <label className={fieldLabelClass}>
-                          Colour name
-                          <Input
-                            required
-                            maxLength={40}
-                            value={variant.name}
-                            onChange={(e) =>
-                              updateColorVariant(variant.key, { name: e.target.value })
-                            }
-                            placeholder={index === 0 ? 'White' : 'Black'}
-                          />
-                        </label>
-                        <label className={fieldLabelClass}>
-                          Swatch
-                          <input
-                            type="color"
-                            value={variant.hex || colorSwatchHex(variant.name)}
-                            onChange={(e) =>
-                              updateColorVariant(variant.key, { hex: e.target.value })
-                            }
-                            aria-label={`Swatch colour for ${displayName}`}
-                            className="mt-1 block h-[38px] w-14 cursor-pointer rounded-control border border-line-strong bg-surface p-1"
-                          />
-                        </label>
-                        <label className={fieldLabelClass}>
-                          Tagged photo
-                          <Select
-                            value={variant.imageRef}
-                            onChange={(e) =>
-                              updateColorVariant(variant.key, { imageRef: e.target.value })
-                            }
-                          >
-                            <option value="">Same as main photo (automatic)</option>
-                            {colorImageOptions.map((option) => (
-                              <option key={option.ref} value={option.ref}>
-                                {option.label}
-                              </option>
-                            ))}
-                          </Select>
-                        </label>
+              {editingProduct && (editingProduct.product_images ?? []).length > 0 && (
+                <div className="mt-4">
+                  <p className="text-sm font-medium text-label">Current gallery</p>
+                  <div className="mt-2 flex flex-wrap gap-3">
+                    {(editingProduct.product_images ?? []).map((image) => (
+                      <figure key={image.id} className="w-28">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={image.url}
+                          alt={image.alt_text ?? editingProduct.name}
+                          className="aspect-square w-full rounded-control border border-line object-cover"
+                        />
                         <Button
-                          type="button"
                           variant="danger-ghost"
                           size="inline-xs"
-                          onClick={() => removeColorVariant(variant.key)}
-                          className="sm:mb-2"
+                          onClick={() => void deleteImage(editingProduct.id, image.id)}
+                          className="mt-1 w-full"
                         >
-                          Remove
+                          Remove{image.is_primary ? ' (primary)' : ''}
                         </Button>
-                      </div>
+                      </figure>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div className="mt-6 border-t border-line pt-4">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-medium text-label">Available colours</p>
+                    <p className="mt-1 text-xs text-faint">
+                      Shown under the product on the landing page. Upload photos above, then tag each
+                      colour with a photo — shoppers click a swatch to swap the product image. Up to{' '}
+                      {MAX_COLOR_VARIANTS}.
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={addColorVariant}
+                    disabled={colorVariants.length >= MAX_COLOR_VARIANTS}
+                  >
+                    Add colour
+                  </Button>
+                </div>
 
-                      <div className="mt-3 flex items-center gap-3">
-                        <div className="h-16 w-16 shrink-0 overflow-hidden rounded-control border border-line bg-canvas">
-                          {previewUrl ? (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img
-                              src={previewUrl}
-                              alt={`Preview for ${displayName}`}
-                              className="h-full w-full object-cover"
-                            />
-                          ) : (
-                            <div className="flex h-full items-center justify-center px-1 text-center text-[10px] uppercase tracking-wide text-faint">
-                              No photo
+                {colorVariants.length === 0 ? (
+                  <p className="mt-3 text-sm text-faint">
+                    No colour options yet. Add one to show a colour palette under this product.
+                  </p>
+                ) : (
+                  <div className="mt-3 space-y-3">
+                    {colorVariants.map((variant, index) => {
+                      const selectedOption = colorImageOptions.find(
+                        (option) => option.ref === variant.imageRef
+                      );
+                      const previewUrl =
+                        variant.imageRef === ''
+                          ? colorImageOptions.find((option) => option.ref === 'hero')?.preview ?? null
+                          : selectedOption?.preview ??
+                            (variant.imageRef.startsWith('url:')
+                              ? variant.imageRef.slice('url:'.length)
+                              : null);
+                      const taggedLabel =
+                        variant.imageRef === ''
+                          ? 'Same as main photo (automatic)'
+                          : selectedOption?.label ?? 'Missing photo';
+                      const displayName = variant.name.trim() || 'colour';
+
+                      return (
+                        <div key={variant.key} className="rounded-control border border-line p-3">
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto] sm:items-end">
+                            <label className={fieldLabelClass}>
+                              Colour name
+                              <Input
+                                required
+                                maxLength={40}
+                                value={variant.name}
+                                onChange={(e) =>
+                                  updateColorVariant(variant.key, { name: e.target.value })
+                                }
+                                placeholder={index === 0 ? 'White' : 'Black'}
+                              />
+                            </label>
+                            <label className={fieldLabelClass}>
+                              Swatch
+                              <input
+                                type="color"
+                                value={variant.hex || colorSwatchHex(variant.name)}
+                                onChange={(e) =>
+                                  updateColorVariant(variant.key, { hex: e.target.value })
+                                }
+                                aria-label={`Swatch colour for ${displayName}`}
+                                className="mt-1 block h-[38px] w-14 cursor-pointer rounded-control border border-line-strong bg-surface p-1"
+                              />
+                            </label>
+                            <label className={fieldLabelClass}>
+                              Tagged photo
+                              <Select
+                                value={variant.imageRef}
+                                onChange={(e) =>
+                                  updateColorVariant(variant.key, { imageRef: e.target.value })
+                                }
+                              >
+                                <option value="">Same as main photo (automatic)</option>
+                                {colorImageOptions.map((option) => (
+                                  <option key={option.ref} value={option.ref}>
+                                    {option.label}
+                                  </option>
+                                ))}
+                              </Select>
+                            </label>
+                            <Button
+                              type="button"
+                              variant="danger-ghost"
+                              size="inline-xs"
+                              onClick={() => removeColorVariant(variant.key)}
+                              className="sm:mb-2"
+                            >
+                              Remove
+                            </Button>
+                          </div>
+
+                          <div className="mt-3 flex items-center gap-3">
+                            <div className="h-16 w-16 shrink-0 overflow-hidden rounded-control border border-line bg-canvas">
+                              {previewUrl ? (
+                                // eslint-disable-next-line @next/next/no-img-element
+                                <img
+                                  src={previewUrl}
+                                  alt={`Preview for ${displayName}`}
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : (
+                                <div className="flex h-full items-center justify-center px-1 text-center text-[10px] uppercase tracking-wide text-faint">
+                                  No photo
+                                </div>
+                              )}
                             </div>
-                          )}
+                            <div className="min-w-0 text-xs text-faint">
+                              <p>
+                                <span className="font-medium text-label">Tagged image:</span>{' '}
+                                {taggedLabel}
+                              </p>
+                              <p className="mt-1">
+                                Clicking the {displayName} swatch shows this photo on product cards.
+                              </p>
+                            </div>
+                          </div>
                         </div>
-                        <div className="min-w-0 text-xs text-faint">
-                          <p>
-                            <span className="font-medium text-label">Tagged image:</span>{' '}
-                            {taggedLabel}
-                          </p>
-                          <p className="mt-1">
-                            Clicking the {displayName} swatch shows this photo on product cards.
-                          </p>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+            </div>
+          </details>
 
           <div className="mt-5 flex flex-wrap gap-3">
             <Button type="submit" variant="primary" size="lg" disabled={saving}>

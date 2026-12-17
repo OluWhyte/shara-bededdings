@@ -33,12 +33,12 @@ create table if not exists public.products (
   category_id uuid references public.categories(id) on delete set null,
   brand text not null,
   sku text unique,
-  description text not null,
+  description text,
   short_description text,
   material text,
   thread_count int,
-  size text not null,
-  color text not null,
+  size text,
+  color text,
   color_variants jsonb not null default '[]'::jsonb,
   pattern text,
   price decimal(10, 2) not null,
@@ -244,6 +244,15 @@ begin
       add constraint products_currency_check check (currency in ('NGN', 'USD'));
   end if;
 end $$;
+
+-- The product card and homepage only need name, price, photo and a short line,
+-- so the deep product-page fields are optional. Older databases created
+-- description/size/color NOT NULL, which forced admins to invent values (and
+-- then showed an empty "Colour" row on the product page). Dropping the NOT NULL
+-- lets a blank field stay blank; the storefront simply omits the label.
+alter table public.products alter column description drop not null;
+alter table public.products alter column size drop not null;
+alter table public.products alter column color drop not null;
 
 -- Rename the legacy fee and address columns on existing databases so every
 -- layer uses delivery naming. Fresh installs already have the new names above.

@@ -249,6 +249,7 @@ app.get('/', (req, res) => {
         'POST /api/orders',
         'GET /api/orders',
         'GET /api/orders/:userId',
+        'GET /api/products/:productId/review-eligibility',
         'POST /api/reviews'
       ],
       admin: [
@@ -1163,6 +1164,42 @@ app.get('/api/orders', requireAuth, async (req, res) => {
   }
 });
 
+// Collapses the caller's orders for one product into the two states the product
+// page needs: may they review it now, or is a purchase still on its way? Only a
+// delivered order counts, matching the verified_purchase badge the database
+// trigger derives from delivered orders.
+function summarizeReviewEligibility(orders) {
+  const rows = Array.isArray(orders) ? orders.filter(Boolean) : [];
+  const delivered = rows.some((order) => order.status === 'delivered');
+  return { can_review: delivered, has_open_order: !delivered && rows.length > 0 };
+}
+
+// Orders that could make the caller eligible to review one product. Cancelled
+// orders never count, and RLS already limits the rows to the caller's own.
+async function reviewEligibilityFor(db, userId, productId) {
+  const { data, error } = await db
+    .from('orders')
+    .select('id, status, order_items!inner(product_id)')
+    .eq('user_id', userId)
+    .eq('order_items.product_id', productId)
+    .in('status', ['pending', 'processing', 'shipped', 'delivered']);
+  if (error) throw error;
+  return summarizeReviewEligibility(data);
+}
+
+// Whether the caller may review this product. The product page asks first so the
+// review form only appears for customers who received the item.
+app.get('/api/products/:productId/review-eligibility', requireAuth, async (req, res) => {
+  try {
+    if (!isUuid(req.params.productId)) {
+      return res.status(400).json({ error: 'productId must be a UUID' });
+    }
+    res.json(await reviewEligibilityFor(req.db, req.caller.user.id, req.params.productId));
+  } catch (error) {
+    fail(res, error);
+  }
+});
+
 // Create a review as the caller
 app.post('/api/reviews', requireAuth, async (req, res) => {
   try {
@@ -1185,6 +1222,16 @@ app.post('/api/reviews', requireAuth, async (req, res) => {
     }
     const cleanTitle =
       typeof title === 'string' && title.trim() ? title.trim().slice(0, 150) : null;
+
+    // Reviews are purchase-gated: only a customer whose order for this product
+    // has been delivered may review it. The same rule drives the product page,
+    // which hides the review form until then.
+    const eligibility = await reviewEligibilityFor(req.db, req.caller.user.id, product_id);
+    if (!eligibility.can_review) {
+      return res.status(403).json({
+        error: 'You can review this product once an order for it has been delivered.'
+      });
+    }
 
     // reviewer_name and verified_purchase are derived server-side: the name from
     // the caller's token and the badge by the trg_reviews_server_fields trigger
@@ -1660,7 +1707,10 @@ const PRODUCT_FIELDS = [
 const DECIMAL_FIELDS = ['price', 'compare_at_price'];
 const INTEGER_FIELDS = ['thread_count', 'stock_quantity', 'low_stock_threshold'];
 const BOOLEAN_FIELDS = ['is_active', 'is_featured', 'show_on_homepage'];
-const REQUIRED_ON_CREATE = ['name', 'slug', 'brand', 'description', 'size', 'color', 'price'];
+// Only the fields a product card, the catalogue and the homepage cannot do
+// without. Everything else (description, size, colour, material, care, photos)
+// is optional and simply omitted from the storefront when blank.
+const REQUIRED_ON_CREATE = ['name', 'slug', 'brand', 'price'];
 const HOMEPAGE_SECTIONS = ['best_of_sale', 'new_trending', 'shop_the_look'];
 
 const MAX_COLOR_VARIANTS = 8;
@@ -2423,6 +2473,7 @@ module.exports.helpers = {
   withDeliverySettings,
   storagePathFromPublicUrl,
   summarizeRatings,
+  summarizeReviewEligibility,
   DEFAULT_LANDING_CONTENT,
   DEFAULT_DELIVERY_SETTINGS,
   POSTGREST_ORDER_STATUSES: ORDER_STATUSES,

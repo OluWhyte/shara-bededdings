@@ -57,8 +57,8 @@ code = payload.get("error_code") or payload.get("error") or "unknown"
 msg = payload.get("msg") or payload.get("error_description") or ""
 print(f"  FAILED: {code} - {msg}")
 if code == "email_not_confirmed":
-    print("  -> confirm the address (click the email link) or turn off")
-    print("     Authentication > Sign In / Providers > Confirm email")
+    print("  -> verify the address with the emailed OTP at /verify-email")
+    print("     or turn off Authentication > Sign In / Providers > Confirm email")
 '
   exit 1
 fi

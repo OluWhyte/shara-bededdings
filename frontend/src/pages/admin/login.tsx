@@ -3,7 +3,8 @@ import Head from 'next/head';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
 import { supabaseConfigError, getSupabase } from '@/lib/supabase';
-import { useAuth } from '@/lib/auth';
+import { AuthFlowError, useAuth } from '@/lib/auth';
+import { authUrl } from '@/lib/authRedirect';
 import Alert from '@/components/ui/Alert';
 import BrandLogo from '@/components/BrandLogo';
 import Button from '@/components/ui/Button';
@@ -14,10 +15,12 @@ import { Input } from '@/components/ui/Field';
 export default function AdminLoginPage() {
   const router = useRouter();
   const { signIn, signOut, user, isAdmin, loading, configured } = useAuth();
+  const resetComplete = router.query.reset === '1';
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   // An admin who is already signed in has no reason to see the form again.
@@ -28,9 +31,11 @@ export default function AdminLoginPage() {
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null);
+    setUnverifiedEmail(null);
     setSubmitting(true);
+    const cleanEmail = email.trim();
     try {
-      await signIn(email.trim(), password);
+      await signIn(cleanEmail, password);
       // The form accepts any Supabase account, so the role is checked right
       // after signing in. A customer session is discarded immediately.
       const { data } = await getSupabase().auth.getSession();
@@ -43,6 +48,9 @@ export default function AdminLoginPage() {
       }
       await router.replace('/admin/dashboard');
     } catch (caught) {
+      if (caught instanceof AuthFlowError && caught.code === 'email_not_confirmed') {
+        setUnverifiedEmail(cleanEmail);
+      }
       setError(caught instanceof Error ? caught.message : 'Something went wrong.');
     } finally {
       setSubmitting(false);
@@ -109,6 +117,12 @@ export default function AdminLoginPage() {
               onSubmit={(event) => void handleSubmit(event)}
               className="space-y-4 p-5 shadow-2xl sm:p-6"
             >
+              {resetComplete && (
+                <Alert tone="success" theme="dark" role="status">
+                  Password updated. Sign in with your new password.
+                </Alert>
+              )}
+
               <label className="block text-sm">
                 <span className="font-medium text-sand-300">Admin email</span>
                 <Input
@@ -122,9 +136,20 @@ export default function AdminLoginPage() {
                 />
               </label>
 
-              <label className="block text-sm">
-                <span className="font-medium text-sand-300">Password</span>
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="admin-password" className="block text-sm">
+                    <span className="font-medium text-sand-300">Password</span>
+                  </label>
+                  <Link
+                    href={authUrl('/forgot-password', { next: '/admin/login' })}
+                    className="text-xs text-faint underline hover:text-sand-300"
+                  >
+                    Forgot password?
+                  </Link>
+                </div>
                 <Input
+                  id="admin-password"
                   tone="dark"
                   type="password"
                   required
@@ -133,11 +158,25 @@ export default function AdminLoginPage() {
                   autoComplete="current-password"
                   placeholder="••••••••"
                 />
-              </label>
+              </div>
 
               {error && (
                 <Alert tone="error" theme="dark" role="alert">
                   {error}
+                  {unverifiedEmail && (
+                    <>
+                      {' '}
+                      <Link
+                        href={authUrl('/verify-email', {
+                          email: unverifiedEmail,
+                          next: '/admin/login'
+                        })}
+                        className="underline"
+                      >
+                        Verify your email
+                      </Link>
+                    </>
+                  )}
                 </Alert>
               )}
 

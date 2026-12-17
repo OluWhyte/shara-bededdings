@@ -199,12 +199,14 @@ export default function AdminProductsPage() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState<ProductForm>(EMPTY_FORM);
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [galleryFiles, setGalleryFiles] = useState<File[]>([]);
   const [colorVariants, setColorVariants] = useState<ProductColorVariantDraft[]>([]);
   const [saving, setSaving] = useState(false);
   const [homepageSavingId, setHomepageSavingId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
 
   const heroPreview = useFilePreview(imageFile);
   const newGalleryPreviews = useFilePreviews(galleryFiles);
@@ -241,6 +243,16 @@ export default function AdminProductsPage() {
     setImageFile(null);
     setGalleryFiles([]);
     setColorVariants([]);
+    setShowForm(true);
+  }
+
+  function cancelForm() {
+    setEditingId(null);
+    setForm(EMPTY_FORM);
+    setImageFile(null);
+    setGalleryFiles([]);
+    setColorVariants([]);
+    setShowForm(false);
   }
 
   function startEdit(product: Product) {
@@ -251,6 +263,7 @@ export default function AdminProductsPage() {
     setColorVariants(colorVariantDraftsFromProduct(product));
     setNotice(null);
     setError(null);
+    setShowForm(true);
   }
 
   function addColorVariant() {
@@ -362,6 +375,7 @@ export default function AdminProductsPage() {
         await authedFetch('/api/admin/products', { method: 'POST', body: data });
       }
       startCreate();
+      setShowForm(false);
       await loadAll();
       setNotice(message);
     } catch (caught) {
@@ -456,9 +470,14 @@ export default function AdminProductsPage() {
       title="Products"
       subtitle="Add, edit and retire items in the catalogue."
       actions={
-        <Button onClick={() => void loadAll()} disabled={loading}>
-          {loading ? 'Refreshing…' : 'Refresh'}
-        </Button>
+        <div className="flex gap-2">
+          <Button onClick={() => void loadAll()} disabled={loading} variant="secondary">
+            {loading ? 'Refreshing…' : 'Refresh'}
+          </Button>
+          <Button onClick={startCreate} variant="primary">
+            + Add product
+          </Button>
+        </div>
       }
     >
       {error && (
@@ -473,15 +492,24 @@ export default function AdminProductsPage() {
       )}
 
       <div className="mt-6 space-y-8">
-        <Card as="form" onSubmit={(event) => void saveProduct(event)} className="p-4 sm:p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-medium">{editingId ? 'Edit product' : 'Add a product'}</h2>
-            {editingId && (
-              <Button variant="link" size="inline" onClick={startCreate}>
-                Cancel edit
-              </Button>
-            )}
-          </div>
+        {/* ── Add / Edit product modal ── */}
+        {showForm && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+            {/* Backdrop — click to cancel */}
+            <div
+              className="absolute inset-0 bg-black/40"
+              onClick={cancelForm}
+              aria-hidden
+            />
+            {/* Modal panel */}
+            <div className="relative z-10 flex max-h-[90vh] w-full max-w-2xl flex-col overflow-y-auto rounded-panel bg-white shadow-2xl">
+              <Card as="form" onSubmit={(event) => void saveProduct(event)} className="flex-1 p-4 sm:p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-medium">{editingId ? 'Edit product' : 'Add a product'}</h2>
+                  <Button variant="link" size="inline" onClick={cancelForm}>
+                    {editingId ? 'Cancel edit' : 'Cancel'}
+                  </Button>
+                </div>
 
           <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
             <label className={fieldLabelClass}>
@@ -831,15 +859,38 @@ export default function AdminProductsPage() {
             </Button>
           </div>
         </Card>
+            </div>
+          </div>
+        )}
         <section>
-          <h2 className="font-medium">All products</h2>
-          <p className="mt-1 text-sm text-subtle">
-            Includes inactive products. Only active ones appear in the shop. Untick &ldquo;Show on
-            homepage&rdquo; to hide a product from homepage sections and the homepage grid without
-            deleting it.
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex h-9 min-w-[200px] items-center rounded-control border border-line-strong bg-surface px-3 focus-within:border-ink sm:min-w-[260px]">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="mr-2 h-4 w-4 shrink-0 text-faint" aria-hidden>
+                <circle cx="11" cy="11" r="7" /><path d="m21 21-4.35-4.35" />
+              </svg>
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search products…"
+                aria-label="Search products"
+                className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-faint"
+              />
+            </div>
+          </div>
           <ul className="mt-4 space-y-3">
-            {products.map((product) => {
+            {products
+              .filter((p) => {
+                if (!searchQuery.trim()) return true;
+                const q = searchQuery.toLowerCase();
+                return (
+                  p.name.toLowerCase().includes(q) ||
+                  (p.sku ?? '').toLowerCase().includes(q) ||
+                  (p.brand ?? '').toLowerCase().includes(q) ||
+                  (p.color ?? '').toLowerCase().includes(q)
+                );
+              })
+              .map((product) => {
               const sectionLabels = homepageSectionLabels(product.homepage_sections);
               return (
               <Card
@@ -902,9 +953,18 @@ export default function AdminProductsPage() {
               </Card>
               );
             })}
-            {products.length === 0 && !loading && (
+            {products.filter((p) => {
+              if (!searchQuery.trim()) return true;
+              const q = searchQuery.toLowerCase();
+              return (
+                p.name.toLowerCase().includes(q) ||
+                (p.sku ?? '').toLowerCase().includes(q) ||
+                (p.brand ?? '').toLowerCase().includes(q) ||
+                (p.color ?? '').toLowerCase().includes(q)
+              );
+            }).length === 0 && !loading && (
               <EmptyState as="li" className="py-10">
-                No products yet. Use the form above to add the first one.
+                {searchQuery.trim() ? `No products match "${searchQuery}".` : 'No products yet. Use the form above to add the first one.'}
               </EmptyState>
             )}
           </ul>

@@ -76,6 +76,44 @@ function ilikeValue(term) {
   return `"%${cleaned}%"`;
 }
 
+// Default delivery address saved on profiles.address. Kept in the same shape as
+// orders.delivery_address so checkout can pre-fill directly. Required lines must
+// be non-empty; optional lines are stored as null so the client can distinguish
+// "not supplied" from an intentional value.
+const PROFILE_ADDRESS_LIMITS = {
+  line1: 200,
+  line2: 200,
+  city: 100,
+  region: 100,
+  postal_code: 20,
+  country: 100
+};
+
+function parseProfileAddress(raw) {
+  if (raw === null) return { value: null };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { error: 'Address must be an object' };
+  }
+
+  const address = {};
+  for (const [key, limit] of Object.entries(PROFILE_ADDRESS_LIMITS)) {
+    const value = raw[key];
+    if (value !== undefined && value !== null && typeof value !== 'string') {
+      return { error: `${key} must be text` };
+    }
+    const text = typeof value === 'string' ? value.trim() : '';
+    if (text.length > limit) {
+      return { error: `${key} must be ${limit} characters or fewer` };
+    }
+    address[key] = text || null;
+  }
+
+  if (!address.line1) return { error: 'Address line 1 is required' };
+  if (!address.city) return { error: 'City is required' };
+  if (!address.country) return { error: 'Country is required' };
+  return { value: address };
+}
+
 // Sends a safe error response. The real error is logged server-side; the client
 // gets a stable message instead of raw Postgres/PostgREST text (which can leak
 // table names, constraint names and SQL fragments). Error code 'P0001' is what
@@ -723,8 +761,26 @@ app.get('/api/me', requireAuth, async (req, res) => {
 app.put('/api/me', requireAuth, async (req, res) => {
   try {
     const updates = {};
-    if (typeof req.body.full_name === 'string') updates.full_name = req.body.full_name;
+    if (typeof req.body.first_name === 'string') updates.first_name = req.body.first_name.trim();
+    if (typeof req.body.last_name === 'string') updates.last_name = req.body.last_name.trim();
+    // Backwards compatibility for older clients that still send a single name.
+    if (
+      typeof req.body.first_name !== 'string' &&
+      typeof req.body.last_name !== 'string' &&
+      typeof req.body.full_name === 'string'
+    ) {
+      const parts = req.body.full_name.trim().split(/\s+/);
+      updates.first_name = parts[0] || '';
+      updates.last_name = parts.slice(1).join(' ');
+    }
     if (typeof req.body.phone === 'string') updates.phone = req.body.phone;
+    if (req.body.address !== undefined) {
+      const parsedAddress = parseProfileAddress(req.body.address);
+      if (parsedAddress.error) {
+        return res.status(400).json({ error: parsedAddress.error });
+      }
+      updates.address = parsedAddress.value;
+    }
     if (Object.keys(updates).length === 0) {
       return res.status(400).json({ error: 'No supported fields supplied' });
     }
@@ -1135,7 +1191,11 @@ app.post('/api/reviews', requireAuth, async (req, res) => {
     // from their delivered orders. Neither is trusted from the request body.
     // Never derive the public display name from the user's email address.
     const metadata = req.caller.user.user_metadata || {};
-    const reviewerName = metadata.full_name || metadata.name || 'Customer';
+    const reviewerName =
+      [metadata.first_name, metadata.last_name].filter(Boolean).join(' ') ||
+      metadata.full_name ||
+      metadata.name ||
+      'Customer';
 
     const { data, error } = await req.db
       .from('reviews')
@@ -2347,6 +2407,7 @@ module.exports = app;
 module.exports.helpers = {
   isUuid,
   ilikeValue,
+  parseProfileAddress,
   normalizeCurrency,
   SUPPORTED_CURRENCIES,
   parseProductPayload,

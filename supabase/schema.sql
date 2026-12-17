@@ -4,8 +4,13 @@
 -- Profiles table extending auth.users
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
-  full_name text not null,
+  first_name text not null default '',
+  last_name text not null default '',
+  full_name text generated always as (
+    trim(both ' ' from coalesce(first_name, '') || ' ' || coalesce(last_name, ''))
+  ) stored,
   phone text,
+  address jsonb,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -284,6 +289,75 @@ begin
   end if;
 end $$;
 
+-- Default delivery address saved from the account page and pre-filled at
+-- checkout. Same JSONB keys as orders.delivery_address: line1, line2, city,
+-- region, postal_code, country. One address per customer is enough for the
+-- current address-book UI; the API validates the object before writing.
+alter table public.profiles add column if not exists address jsonb;
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'profiles_address_object_check'
+      and conrelid = 'public.profiles'::regclass
+  ) then
+    alter table public.profiles
+      add constraint profiles_address_object_check
+      check (address is null or jsonb_typeof(address) = 'object');
+  end if;
+end $$;
+
+-- Names are stored separately. full_name is a generated display column so
+-- reads such as review reviewer names keep working without duplicate storage.
+do $$
+begin
+  if not exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'profiles' and column_name = 'first_name'
+  ) then
+    alter table public.profiles add column first_name text not null default '';
+  end if;
+
+  if not exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'profiles' and column_name = 'last_name'
+  ) then
+    alter table public.profiles add column last_name text not null default '';
+  end if;
+
+  if exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'profiles'
+      and column_name = 'full_name' and is_generated = 'NEVER'
+  ) then
+    update public.profiles
+    set first_name = split_part(trim(full_name), ' ', 1),
+        last_name = trim(substr(
+          trim(full_name),
+          length(split_part(trim(full_name), ' ', 1)) + 1
+        ))
+    where coalesce(first_name, '') = '' and coalesce(last_name, '') = '';
+
+    alter table public.profiles drop column full_name;
+  end if;
+
+  update public.profiles set first_name = '' where first_name is null;
+  update public.profiles set last_name = '' where last_name is null;
+  alter table public.profiles alter column first_name set default '';
+  alter table public.profiles alter column first_name set not null;
+  alter table public.profiles alter column last_name set default '';
+  alter table public.profiles alter column last_name set not null;
+
+  if not exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'profiles' and column_name = 'full_name'
+  ) then
+    alter table public.profiles add column full_name text generated always as (
+      trim(both ' ' from coalesce(first_name, '') || ' ' || coalesce(last_name, ''))
+    ) stored;
+  end if;
+end $$;
+
 -- Auto-maintain updated_at instead of relying on the client.
 create or replace function public.set_updated_at()
 returns trigger
@@ -329,16 +403,26 @@ language plpgsql
 security definer
 set search_path = public
 as $$
+declare
+  v_first text;
+  v_last text;
+  v_full text;
 begin
-  insert into public.profiles (id, full_name)
-  values (
-    new.id,
-    coalesce(
-      nullif(new.raw_user_meta_data->>'full_name', ''),
-      nullif(split_part(coalesce(new.email, ''), '@', 1), ''),
-      'customer'
-    )
-  )
+  v_full := trim(coalesce(new.raw_user_meta_data->>'full_name', ''));
+  v_first := coalesce(
+    nullif(trim(new.raw_user_meta_data->>'first_name'), ''),
+    nullif(split_part(v_full, ' ', 1), ''),
+    nullif(split_part(coalesce(new.email, ''), '@', 1), ''),
+    'customer'
+  );
+  v_last := coalesce(
+    nullif(trim(new.raw_user_meta_data->>'last_name'), ''),
+    nullif(trim(substr(v_full, length(split_part(v_full, ' ', 1)) + 1)), ''),
+    ''
+  );
+
+  insert into public.profiles (id, first_name, last_name)
+  values (new.id, v_first, v_last)
   on conflict (id) do nothing;
   return new;
 end;
@@ -349,13 +433,22 @@ create trigger on_auth_user_created after insert on auth.users
   for each row execute function public.handle_new_user();
 
 -- Backfill accounts created before the trigger existed.
-insert into public.profiles (id, full_name)
+insert into public.profiles (id, first_name, last_name)
 select
   u.id,
   coalesce(
-    nullif(u.raw_user_meta_data->>'full_name', ''),
+    nullif(trim(u.raw_user_meta_data->>'first_name'), ''),
+    nullif(split_part(trim(coalesce(u.raw_user_meta_data->>'full_name', '')), ' ', 1), ''),
     nullif(split_part(coalesce(u.email, ''), '@', 1), ''),
     'customer'
+  ),
+  coalesce(
+    nullif(trim(u.raw_user_meta_data->>'last_name'), ''),
+    nullif(trim(substr(
+      trim(coalesce(u.raw_user_meta_data->>'full_name', '')),
+      length(split_part(trim(coalesce(u.raw_user_meta_data->>'full_name', '')), ' ', 1)) + 1
+    )), ''),
+    ''
   )
 from auth.users u
 where not exists (select 1 from public.profiles p where p.id = u.id)

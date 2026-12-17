@@ -100,6 +100,16 @@ test('create_order is executable by authenticated only', () => {
   );
 });
 
+test('profiles.address is an idempotent JSONB upgrade with an object check', () => {
+  const start = schema.indexOf('create table if not exists public.profiles');
+  const end = schema.indexOf('-- Categories for beddings', start);
+  assert.ok(start !== -1 && end > start, 'profiles table definition not found');
+  assert.match(schema.slice(start, end), /address jsonb/);
+  assert.match(schema, /alter table public\.profiles add column if not exists address jsonb/i);
+  assert.match(schema, /add constraint profiles_address_object_check/i);
+  assert.match(schema, /jsonb_typeof\(address\) = 'object'/i);
+});
+
 test('products.color_variants is an idempotent JSONB upgrade', () => {
   const start = schema.indexOf('create table if not exists public.products');
   const end = schema.indexOf('-- Product images/gallery', start);

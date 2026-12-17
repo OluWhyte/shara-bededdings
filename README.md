@@ -55,7 +55,7 @@ Shara Beddings and Interiors
 
 **Tables Created (13 tables):**
 
-1. **profiles** - Extends `auth.users` with user data (name, phone, address, preferences)
+1. **profiles** - Extends `auth.users` with user data (name, phone and saved default delivery address as `address` JSONB)
 2. **categories** - Product categories (Sheet Sets, Duvets, Pillows, Towels, etc.)
 3. **products** - Main product catalog with bedding specifications (size, material, thread count, colors) and colour swatches tagged to photos
 4. **product_sections** - Curated homepage placements (`best_of_sale`, `new_trending`, `shop_the_look`)
@@ -127,7 +127,7 @@ totals/status/payment_status, and only `authenticated` may execute it.
 | `GET /api/landing-content` | `public` | Editable landing page copy and media |
 | `GET /api/delivery-settings` | `public` | Current per-currency delivery fee and free-delivery threshold |
 | `GET /api/me` | `signed-in` | Current user + role + profile |
-| `PUT /api/me` | `signed-in` | Update own `full_name` / `phone` |
+| `PUT /api/me` | `signed-in` | Update own `first_name` / `last_name` / `phone` |
 | `GET /api/cart` | `signed-in` | Own cart |
 | `GET /api/cart/totals` | `signed-in` | Delivery/tax quote for the cart (same rules `create_order` uses) |
 | `POST /api/cart` | `signed-in` | Add item (merges per user + product) |
@@ -203,7 +203,7 @@ displayed photo when a shopper clicks a colour.
 | `src/components/ProductColorSwatches.tsx` | Shared colour palette buttons for cards and product detail |
 | `src/lib/productColors.ts` | Colour-variant normalisation and name→swatch fallback colours |
 | `src/pages/cart.tsx` | Cart: quantity changes, remove, server totals, link to checkout |
-| `src/pages/checkout.tsx` | Delivery form → `POST /api/orders` → redirect to order history |
+| `src/pages/checkout.tsx` | Delivery form pre-filled from the saved address (still editable) → `POST /api/orders` → redirect to order history |
 | `src/pages/orders.tsx` | Order history with status, line items, totals and address |
 | `src/pages/admin/login.tsx` | Dedicated admin sign-in (`/admin/login`); rejects non-admin accounts |
 | `src/pages/admin/dashboard.tsx` | Admin overview (`/admin/dashboard`): stats, recent orders, low stock, quick actions |
@@ -214,12 +214,20 @@ displayed photo when a shopper clicks a colour.
 | `src/components/admin/AdminLayout.tsx` | Admin shell: separate admin header (dark) + side navigation; guards `/admin/*` |
 | `src/pages/size-guide.tsx` | Size guide tables by category (`GET /api/size-guide`) |
 | `src/pages/care.tsx` | Material care cards (`GET /api/material-info`) |
-| `src/pages/login.tsx` | Sign in / sign up via Supabase Auth |
+| `src/pages/login.tsx` | Customer sign-in (`/login`); preserves `?next=/cart` etc. through the auth flow |
+| `src/pages/signup.tsx` | Customer sign-up (`/signup`); emails an 8-digit verification code |
+| `src/pages/verify-email.tsx` | OTP verification (`/verify-email`); redirects to `next` (`/account` by default) |
+| `src/pages/forgot-password.tsx` | Request a password-reset code (`/forgot-password`) |
+| `src/pages/reset-password.tsx` | Verify the reset code and set a new password (`/reset-password`) |
+| `src/components/auth/AuthLayout.tsx` | Shared frame for sign-in, sign-up, verification and password pages |
+| `src/components/auth/OtpInput.tsx` | 8-digit one-time-code input with paste/autofill support |
+| `src/lib/authRedirect.ts` | `safeNextPath()` (open-redirect guard) and `authUrl()` query builders |
+| `src/lib/useResendCooldown.ts` | Countdown hook for the 60-second OTP resend cooldown |
 | `src/pages/account.tsx` | My account: update profile form, cart and order links, sign out |
 | `src/styles/globals.css` | Tailwind v4 design tokens: neutral/feedback palettes, brand palette, shapes |
 | `src/lib/api.ts` | Typed `fetch` wrapper (`apiFetch`, `ApiError`, `formatPrice`, cart update event) |
 | `src/lib/supabase.ts` | Browser Supabase client (publishable key + auth only) |
-| `src/lib/auth.tsx` | `useAuth()`: session, role, `signIn`/`signUp`/`signOut`, `authedFetch` |
+| `src/lib/auth.tsx` | `useAuth()`: session, role, `signIn`/`signUp`/`verifySignupOtp`/`resendSignupOtp`/`requestPasswordReset`/`verifyRecoveryOtp`/`updatePassword`/`signOut`, `authedFetch` |
 | `src/lib/landing.tsx` | Landing content defaults/types, `mergeLandingContent()`, shared storefront provider |
 
 ### Brand colours
@@ -457,14 +465,33 @@ supabase db query --remote=<ref> -f supabase/seed-dev-products.sql
 supabase db query --remote=<ref> "delete from public.products where sku like 'DEV-%'"
 ```
 
-**Signing up.** Email confirmation is currently **off** for this project
-(`supabase/config.toml` declares `auth.email.enable_confirmations = false`, pushed
-with `supabase config push`). That removes the confirmation round-trip *and* the
-built-in sender's rate limit (a couple of messages per hour), which otherwise
-returns `over_email_send_rate_limit` after a few test signups. Set it back to
-`true` and push again before real customers arrive.
+**Signing up (OTP only).** `supabase/config.toml` declares
+`auth.email.enable_confirmations = true` and `auth.email.otp_length = 8`
+(`AUTH_OTP_LENGTH = 8` in `frontend/src/lib/auth.tsx`), pushed with
+`supabase config push`. The flow is strictly one-time codes — no email links are
+handled:
 
-Three throwaway accounts exist for testing:
+1. `/signup` collects first name and surname separately (stored in
+   `profiles.first_name` / `profiles.last_name`; `profiles.full_name` is
+   generated) and one password field with a show/hide eye, then calls `signUp()`;
+   Supabase emails an 8-digit code.
+2. `/verify-email?email=…&next=…` submits it with
+   `verifyOtp({ email, token, type: 'email' })`, starts the session and redirects
+   to `next` — `/cart`, `/checkout` or `/account` depending on where the customer
+   started; the default is `/account`.
+3. `/forgot-password` → `/reset-password` uses
+   `verifyOtp({ email, token, type: 'recovery' })` and `updateUser({ password })`.
+
+**Email setup (required).** On the Free Plan the built-in Supabase sender cannot
+edit email templates (`supabase config push` returns `entitlement_required`),
+only delivers to project team members, and is limited to 2 messages/hour. Configure
+custom SMTP under **Authentication → SMTP** (works on Free), then paste
+`supabase/templates/confirmation.html` and `supabase/templates/recovery.html`
+into **Authentication → Emails → Confirm signup / Reset password**. Both use
+`{{ .Token }}` only; without them customers receive the default link, which this
+app does not accept. Test with a real inbox before launch.
+
+Three pre-created accounts exist for testing:
 
 | Account | Role | Password |
 |---|---|---|
@@ -472,8 +499,9 @@ Three throwaway accounts exist for testing:
 | `dev.shopper@shara-beddings.dev` | customer | `SharaDevTest123!` |
 | `dev.admin@shara-beddings.dev` | admin | `SharaDevTest123!` |
 
-They never receive mail, so they only work while confirmations are off. Remove
-them with `delete from auth.users where email like 'dev.%@shara-beddings.dev'`
+They were created while confirmations were off, so they skip the OTP step and
+are only useful for sign-in/admin testing. Use a real inbox to test verification.
+Remove them with `delete from auth.users where email like 'dev.%@shara-beddings.dev'`
 (profiles, carts and orders follow via `on delete cascade`).
 
 ### Scripts
@@ -520,8 +548,9 @@ Supabase database schema complete
 1. **Integrate a payment provider** (Stripe Checkout + webhook updating
    `payment_status`, or a local provider). Orders currently start as `pending`.
 2. **Replace the `DEV-` placeholder products** with real stock and photos via
-   `/admin/dashboard`, then remove the `dev.*` test accounts and turn email
-   confirmation back on (`supabase/config.toml`).
+   `/admin/dashboard`, remove the `dev.*` test accounts, and finish live email
+   setup: custom SMTP plus the OTP templates in `supabase/templates/` (see
+   [SUPABASE_SETUP.md](./SUPABASE_SETUP.md#email-confirmation-and-otp-emails)).
 3. **Deploy both projects to Vercel** (API root + `frontend/`) with
    `NEXT_PUBLIC_API_URL` pointing at the API domain.
 4. **Add email notifications** (order confirmation, shipped) — needs SMTP or a
@@ -540,8 +569,10 @@ Supabase database schema complete
   limit; larger originals need a direct browser→Supabase Storage upload.
 - The Supabase Free project pauses after 7 days without activity; hit
   `/api/categories` from an uptime monitor or move to Pro.
-- `supabase/config.toml` keeps email confirmation off for the dev project; turn
-  it on before real customers sign up.
+- Signup and password recovery are OTP-only. Until custom SMTP is configured and
+  `supabase/templates/confirmation.html` / `recovery.html` are installed in the
+  Supabase dashboard (or pushed), the default sender emails links to team members
+  only and customers cannot complete verification.
 
 ## Support
 

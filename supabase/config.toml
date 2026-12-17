@@ -1,11 +1,33 @@
 # Declares only the settings this repo intentionally manages. `supabase config
 # push` leaves everything else untouched, so keep this file minimal.
 #
-# enable_confirmations = false applies to this development project only: without
-# it, every signup sends a confirmation email through Supabase's built-in sender,
-# which is rate limited to a couple of messages per hour. Turn it back on (true)
-# before real customers sign up.
+# Email confirmation is ON and signup/recovery are OTP-only: the app expects
+# every auth email to contain the 8-digit {{ .Token }} code (no links).
+# otp_length = 8 must match AUTH_OTP_LENGTH in frontend/src/lib/auth.tsx.
+#
+# The Free Plan can use custom SMTP, but Supabase's built-in sender cannot edit
+# email templates (pushing template changes fails with `entitlement_required`)
+# and only delivers to project team members. Before real customers sign up:
+#   1. Authentication -> SMTP: configure a custom SMTP provider.
+#   2. Authentication -> Emails: paste supabase/templates/confirmation.html and
+#      supabase/templates/recovery.html into the Confirm signup and Reset
+#      password templates (they use {{ .Token }}, never {{ .ConfirmationURL }}).
+# See SUPABASE_SETUP.md for details and dashboard links.
 project_id = "shara-bededdings"
 
 [auth.email]
-enable_confirmations = false
+enable_confirmations = true
+otp_length = 8
+
+# Uncomment these after custom SMTP is configured if you prefer pushing the
+# templates with the CLI, then run:
+#   supabase config push --remote=dlnnvvnotebhcnhsnqxh --yes
+# With the default sender these blocks are rejected with `entitlement_required`.
+# Pasting the same HTML in the dashboard always works once custom SMTP is on.
+# [auth.email.template.confirmation]
+# subject = "Verify your Shara Beddings email"
+# content_path = "./supabase/templates/confirmation.html"
+#
+# [auth.email.template.recovery]
+# subject = "Reset your Shara Beddings password"
+# content_path = "./supabase/templates/recovery.html"

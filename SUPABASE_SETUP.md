@@ -96,6 +96,20 @@ There is deliberately **no `service_role` key anywhere**. See
    - `order_delivery_fee(p_subtotal, p_currency)` and
      `order_totals(p_subtotal, p_currency)` read those settings, and
      `create_order()` stores the resulting fee on the order.
+10. Profile names (applied to the live project): `profiles.first_name` and
+    `profiles.last_name` (`text not null default ''`) store signup names
+    separately; `profiles.full_name` is a generated stored column combining
+    them. Existing rows were backfilled by splitting the old `full_name`, and
+    `handle_new_user` reads `user_metadata.first_name` / `last_name` (falling
+    back to legacy `full_name`). Re-run `schema.sql` to apply.
+11. Saved delivery address (applied to the live project):
+    `profiles.address jsonb` stores the customer's default delivery address
+    using the same keys as `orders.delivery_address` (`line1`, `line2`, `city`,
+    `region`, `postal_code`, `country`). The account page saves it through
+    `PUT /api/me`; checkout pre-fills it and keeps the fields editable, with a
+    checked-by-default option to save checkout edits back to the address book.
+    Existing owner-only `profiles` RLS policies cover the new column; re-run
+    `schema.sql` to apply.
 
 ## Security model
 
@@ -161,20 +175,65 @@ The user must sign in again before the new claim appears in their JWT.
 `schema.sql` now installs `public.handle_new_user()` (SECURITY DEFINER) plus a
 backfill for accounts that predate it.
 
-### Email confirmation
+### Email confirmation and OTP emails
 
-`supabase/config.toml` declares `auth.email.enable_confirmations = false` and is
-applied with:
+`supabase/config.toml` declares:
+
+- `auth.email.enable_confirmations = true`
+- `auth.email.otp_length = 8` (must match `AUTH_OTP_LENGTH` in
+  `frontend/src/lib/auth.tsx`)
+
+Site URL / redirect URLs are intentionally not managed by `config.toml` because
+the app does not handle email-link callbacks; `config push` leaves the live
+project's URL configuration untouched.
+
+Signup and password recovery are **OTP-only**:
+
+- `/signup` → `/verify-email` calls
+  `verifyOtp({ email, token, type: 'email' })`, then redirects to the `next`
+  destination captured from `/login` (`/cart`, `/checkout`, `/account`; default
+  `/account`). Admin accounts go to `/admin/dashboard`.
+- `/forgot-password` → `/reset-password` calls
+  `verifyOtp({ email, token, type: 'recovery' })`, then
+  `updateUser({ password })`.
+- Codes are 8 digits and resend has a 60-second cooldown
+  (`AUTH_OTP_LENGTH` / `AUTH_RESEND_COOLDOWN_SECONDS`).
+
+Apply the config with:
 
 ```bash
-supabase config diff --remote=dlnnvvnotebhcnhsnqxh   # preview, one line changes
+supabase config diff --remote=dlnnvvnotebhcnhsnqxh   # preview changes
 supabase config push --remote=dlnnvvnotebhcnhsnqxh --yes
 ```
 
-Leave it off while testing: with it on, each signup sends mail through Supabase's
-built-in sender, which is throttled to a couple of messages per hour and then
-answers `over_email_send_rate_limit`. Set it back to `true` before launch, or
-configure custom SMTP (Authentication → Emails) and keep it on.
+The live project should report `enable_confirmations = true` and
+`otp_length = 8` after the push; `supabase config diff` should then be clean
+(template bodies are not shown by the diff).
+
+**Custom SMTP and templates are required for live OTP delivery.** The Free Plan
+supports custom SMTP, but Supabase's built-in sender:
+
+- cannot edit email templates — pushing `[auth.email.template.*]` returns
+  `entitlement_required`;
+- only delivers to addresses of project team members;
+- is limited to 2 messages per hour and answers `over_email_send_rate_limit`.
+
+Setup steps on the live project:
+
+1. **Authentication → SMTP**: configure a provider (Resend, Brevo, SendGrid,
+   etc.) with a verified From address.
+2. **Authentication → Emails**:
+   - *Confirm signup* — subject `Verify your Shara Beddings email`, body from
+     `supabase/templates/confirmation.html`.
+   - *Reset password* — subject `Reset your Shara Beddings password`, body from
+     `supabase/templates/recovery.html`.
+3. Both templates render `{{ .Token }}` only — never `{{ .ConfirmationURL }}` —
+   so the email contains the 8-digit code the pages expect.
+4. Test signup, resend and password reset end to end with a real inbox.
+
+Alternatively, after custom SMTP is active, uncomment the two
+`[auth.email.template.*]` blocks in `supabase/config.toml` and push again. The
+dashboard paste always works and avoids any doubt about template-body uploads.
 
 ## Reproducing / re-applying
 
@@ -222,7 +281,7 @@ skip the API entirely to confirm RLS holds on its own.
 | Direct `PATCH /rest/v1/orders` as owner | `[]` — status changes are admin-only |
 | `PUT /api/admin/orders/:id/status` as admin | `200` |
 | `PUT /api/admin/products/:id` with `{price}` only | other fields preserved |
-| Signup with `user_metadata.full_name` | profile row created by `on_auth_user_created` |
+| Signup with `user_metadata.first_name` + `last_name` | profile row created by `on_auth_user_created` |
 | `POST /api/cart` as a fresh signup | `201` (previously `500`, no profile row) |
 | `PATCH /api/cart/:id` to `9999` with 24 in stock | `409 Only 24 ... left in stock` |
 | `PATCH`/`DELETE /api/cart/:id` on another user's item | `404`, row untouched |
@@ -258,6 +317,9 @@ holds just the four `DEV-` placeholder products from
   signed-in user.
 - **No payment provider is integrated.** Orders start with
   `payment_status = 'pending'`; the admin updates it from `/admin/dashboard`.
-- **No email notifications** (confirmation/shipped) — needs custom SMTP.
-- **Email confirmation is off** for this dev project (`supabase/config.toml`);
-  set `enable_confirmations = true` and push again before real customers sign up.
+- **No order/shipping notification emails yet** — auth email is OTP-only and also
+  needs custom SMTP.
+- **Live OTP email setup is still required:** configure custom SMTP and install
+  the two templates from `supabase/templates/`. Email confirmation / `otp_length`
+  are already enabled in `supabase/config.toml`; until templates are installed the
+  built-in sender sends links (not accepted by the app) to team members only.

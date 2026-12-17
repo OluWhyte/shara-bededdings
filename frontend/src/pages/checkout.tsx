@@ -6,7 +6,7 @@ import Alert from '@/components/ui/Alert';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import EmptyState from '@/components/ui/EmptyState';
-import { fieldLabelClass, Input, Textarea } from '@/components/ui/Field';
+import { Checkbox, fieldLabelClass, Input, Textarea } from '@/components/ui/Field';
 import LinkButton from '@/components/ui/LinkButton';
 import PageHeader from '@/components/ui/PageHeader';
 import Skeleton from '@/components/ui/Skeleton';
@@ -17,7 +17,9 @@ import {
   toNumber,
   type CartItem,
   type CartTotals,
-  type Order
+  type Me,
+  type Order,
+  type Profile
 } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 
@@ -31,7 +33,8 @@ export default function CheckoutPage() {
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const [fullName, setFullName] = useState('');
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
   const [phone, setPhone] = useState('');
   const [line1, setLine1] = useState('');
   const [line2, setLine2] = useState('');
@@ -39,6 +42,7 @@ export default function CheckoutPage() {
   const [region, setRegion] = useState('');
   const [postalCode, setPostalCode] = useState('');
   const [country, setCountry] = useState('');
+  const [saveAddressToBook, setSaveAddressToBook] = useState(true);
   const [notes, setNotes] = useState('');
 
   const load = useCallback(async () => {
@@ -62,10 +66,51 @@ export default function CheckoutPage() {
     if (!user) {
       setItems([]);
       setTotals(null);
+      setFirstName('');
+      setLastName('');
+      setPhone('');
+      setLine1('');
+      setLine2('');
+      setCity('');
+      setRegion('');
+      setPostalCode('');
+      setCountry('');
+      setSaveAddressToBook(true);
+      setNotes('');
       return;
     }
     void load();
   }, [user, load]);
+
+  // Prefill the delivery contact and default address from the signed-in
+  // customer's profile. Only fill fields that are still blank so anything typed
+  // before this resolves is never overwritten; every field stays editable.
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    authedFetch<Me>('/api/me')
+      .then((data) => {
+        if (!active || !data.profile) return;
+        const { first_name, last_name, phone: profilePhone, address: savedAddress } = data.profile;
+        setFirstName((current) => current || first_name || '');
+        setLastName((current) => current || last_name || '');
+        setPhone((current) => current || profilePhone || '');
+        if (savedAddress) {
+          setLine1((current) => current || savedAddress.line1 || '');
+          setLine2((current) => current || savedAddress.line2 || '');
+          setCity((current) => current || savedAddress.city || '');
+          setRegion((current) => current || savedAddress.region || '');
+          setPostalCode((current) => current || savedAddress.postal_code || '');
+          setCountry((current) => current || savedAddress.country || '');
+        }
+      })
+      .catch(() => {
+        // Profile prefill is a convenience; checkout still works without it.
+      });
+    return () => {
+      active = false;
+    };
+  }, [user, authedFetch]);
 
   async function placeOrder(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -73,8 +118,12 @@ export default function CheckoutPage() {
     setSubmitting(true);
     setError(null);
     try {
+      const cleanFirstName = firstName.trim();
+      const cleanLastName = lastName.trim();
       const delivery_address = {
-        full_name: fullName.trim(),
+        first_name: cleanFirstName,
+        last_name: cleanLastName,
+        full_name: [cleanFirstName, cleanLastName].filter(Boolean).join(' '),
         phone: phone.trim() || null,
         line1: line1.trim(),
         line2: line2.trim() || null,
@@ -94,6 +143,26 @@ export default function CheckoutPage() {
         })
       });
       notifyCartUpdated();
+
+      if (saveAddressToBook) {
+        try {
+          await authedFetch<Profile>('/api/me', {
+            method: 'PUT',
+            body: JSON.stringify({
+              address: {
+                line1: delivery_address.line1,
+                line2: delivery_address.line2,
+                city: delivery_address.city,
+                region: delivery_address.region,
+                postal_code: delivery_address.postal_code,
+                country: delivery_address.country
+              }
+            })
+          });
+        } catch {
+          // The order is already placed; updating the address book is best-effort.
+        }
+      }
 
       // ─────────────────────────────────────────────────────────────────────────
       // TEMPORARY: Payment gateway not yet connected.
@@ -209,10 +278,16 @@ export default function CheckoutPage() {
         >
           <Card className="min-w-0 space-y-4 p-4 sm:p-5 lg:col-span-3">
             <h2 className="font-medium">Delivery address</h2>
-            <label className={fieldLabelClass}>
-              Full name
-              <Input required value={fullName} onChange={(e) => setFullName(e.target.value)} autoComplete="name" placeholder="Ada Obi" />
-            </label>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <label className={fieldLabelClass}>
+                First name
+                <Input required value={firstName} onChange={(e) => setFirstName(e.target.value)} autoComplete="given-name" placeholder="Ada" />
+              </label>
+              <label className={fieldLabelClass}>
+                Surname
+                <Input required value={lastName} onChange={(e) => setLastName(e.target.value)} autoComplete="family-name" placeholder="Obi" />
+              </label>
+            </div>
             <label className={fieldLabelClass}>
               Phone (optional)
               <Input value={phone} onChange={(e) => setPhone(e.target.value)} autoComplete="tel" placeholder="+234 800 000 0000" />
@@ -243,6 +318,14 @@ export default function CheckoutPage() {
                 <Input required value={country} onChange={(e) => setCountry(e.target.value)} autoComplete="country-name" placeholder="Nigeria" />
               </label>
             </div>
+            <label className="flex items-start gap-2 text-sm text-muted">
+              <Checkbox
+                checked={saveAddressToBook}
+                onChange={(e) => setSaveAddressToBook(e.target.checked)}
+                className="mt-0.5"
+              />
+              Save this address to my address book for next time
+            </label>
             <label className={fieldLabelClass}>
               Order notes (optional)
               <Textarea value={notes} onChange={(e) => setNotes(e.target.value)} rows={2} placeholder="Delivery instructions…" />

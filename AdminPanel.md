@@ -5,9 +5,16 @@ The admin functionality has two layers:
 - **UI:** the admin panel, separate from the storefront header, usable when signed
   in as an admin (see [SUPABASE_SETUP.md](./SUPABASE_SETUP.md#creating-an-admin)):
   - **`/login`** — customer sign-in (customers only; admins are redirected to the
-    dashboard after signing in).
+    dashboard after signing in). `?next=/cart` or `?next=/checkout` is preserved
+    through `/signup` and OTP verification; the default post-auth page is `/account`.
+  - **`/signup`**, **`/verify-email`**, **`/forgot-password`**,
+    **`/reset-password`** — customer auth journey. Sign-up and password recovery
+    use 8-digit email OTPs only (no email-link handling); `/verify-email` redirects
+    to the saved `next` destination once the code is accepted.
   - **`/admin/login`** — dedicated admin sign-in on a dark staff-only screen. A
-    non-admin account is rejected and signed straight back out.
+    non-admin account is rejected and signed straight back out. Unverified staff
+    accounts are sent to `/verify-email?email=…&next=/admin/login`; once verified
+    admins land on `/admin/dashboard`.
   - **`/admin/dashboard`** — overview: product/order/low-stock/paid-revenue
     stats, recent orders, quick actions. All signed-in admin pages share the
     dark admin header (admin badge, storefront link, account email, sign out)

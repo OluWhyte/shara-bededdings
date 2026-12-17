@@ -1,58 +1,49 @@
-import { useState, type FormEvent } from 'react';
-import Head from 'next/head';
+import { useEffect, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
+import AuthLayout from '@/components/auth/AuthLayout';
 import Alert from '@/components/ui/Alert';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import { fieldLabelClass, Input } from '@/components/ui/Field';
-import PageHeader from '@/components/ui/PageHeader';
 import Skeleton from '@/components/ui/Skeleton';
-import { supabaseConfigError } from '@/lib/supabase';
-import { useAuth } from '@/lib/auth';
-
-type Mode = 'signin' | 'signup';
+import { AuthFlowError, useAuth } from '@/lib/auth';
+import { authUrl, safeNextPath } from '@/lib/authRedirect';
+import { getSupabase } from '@/lib/supabase';
 
 export default function LoginPage() {
   const router = useRouter();
-  const { signIn, signUp, user, loading, configured } = useAuth();
-  // Only in-app paths are accepted for the post-login redirect. An absolute URL
-  // or protocol-relative path like "//evil.example" would make this page an
-  // open redirect, so anything that is not a single-slash path becomes "/".
-  const rawNext = typeof router.query.next === 'string' ? router.query.next : '/';
-  const next = rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '/';
+  const { signIn, user, isAdmin, loading, configured } = useAuth();
+  const next = safeNextPath(router.query.next);
+  const resetComplete = router.query.reset === '1';
 
-  const [mode, setMode] = useState<Mode>('signin');
-  const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!loading && user && isAdmin) void router.replace('/admin/dashboard');
+  }, [loading, user, isAdmin, router]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null);
-    setNotice(null);
+    setUnverifiedEmail(null);
     setSubmitting(true);
+    const cleanEmail = email.trim();
     try {
-      if (mode === 'signin') {
-        await signIn(email.trim(), password);
-        await router.push(next);
-        return;
-      }
+      await signIn(cleanEmail, password);
 
-      const { needsConfirmation } = await signUp(email.trim(), password, fullName.trim() || undefined);
-      if (needsConfirmation) {
-        setNotice(
-          'Account created. Check your inbox for the confirmation link, then sign in here.'
-        );
-        setMode('signin');
-        setPassword('');
-      } else {
-        await router.push(next);
-      }
+      // Admins are sent to the admin panel; customers go to their intended page.
+      const { data } = await getSupabase().auth.getSession();
+      const role = (data.session?.user.app_metadata as { role?: string } | undefined)?.role;
+      await router.replace(role === 'admin' ? '/admin/dashboard' : next);
     } catch (caught) {
+      if (caught instanceof AuthFlowError && caught.code === 'email_not_confirmed') {
+        setUnverifiedEmail(cleanEmail);
+      }
       setError(caught instanceof Error ? caught.message : 'Something went wrong.');
     } finally {
       setSubmitting(false);
@@ -64,9 +55,12 @@ export default function LoginPage() {
   }
 
   if (user) {
+    if (isAdmin) return <Skeleton className="mx-auto h-64 max-w-md" />;
     return (
       <Card className="mx-auto max-w-md p-5 text-center sm:p-6">
-        <p className="text-muted">You are already signed in.</p>
+        <p className="text-muted">
+          You are already signed in{user.email ? ` as ${user.email}` : ''}.
+        </p>
         <div className="mt-4 flex flex-col items-center gap-2">
           <Link href={next} className="text-sm font-medium text-ink underline">
             Continue
@@ -77,39 +71,32 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="mx-auto max-w-md">
-      <Head>
-        <title>
-          {mode === 'signin' ? 'Sign in' : 'Create an account'} | Shara Beddings
-        </title>
-      </Head>
-      <PageHeader
-        title={mode === 'signin' ? 'Sign in' : 'Create an account'}
-        description="Your cart and orders are tied to your account, so you need one to buy."
-      />
-
-      {!configured && (
-        <Alert tone="warning" className="mt-4">
-          {supabaseConfigError}
-        </Alert>
-      )}
-
+    <AuthLayout
+      title="Sign in"
+      description="Access your cart, orders and saved details."
+      headTitle="Sign in | Shara Beddings"
+      configured={configured}
+      footer={
+        <>
+          No account yet?{' '}
+          <Link
+            href={authUrl('/signup', { next })}
+            className="font-medium text-ink underline underline-offset-2"
+          >
+            Create one
+          </Link>
+        </>
+      }
+    >
       <Card
         as="form"
         onSubmit={(event) => void handleSubmit(event)}
-        className="mt-6 space-y-4 p-5 sm:p-6"
+        className="space-y-4 p-5 sm:p-6"
       >
-        {mode === 'signup' && (
-          <label className={fieldLabelClass}>
-            Full name
-            <Input
-              type="text"
-              value={fullName}
-              onChange={(event) => setFullName(event.target.value)}
-              autoComplete="name"
-              placeholder="Ada Obi"
-            />
-          </label>
+        {resetComplete && (
+          <Alert tone="success" role="status">
+            Password updated. Sign in with your new password.
+          </Alert>
         )}
 
         <label className={fieldLabelClass}>
@@ -124,53 +111,51 @@ export default function LoginPage() {
           />
         </label>
 
-        <label className={fieldLabelClass}>
-          Password
+        <div>
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="login-password" className={fieldLabelClass}>
+              Password
+            </label>
+            <Link
+              href={authUrl('/forgot-password', { next })}
+              className="text-xs font-medium text-ink underline underline-offset-2"
+            >
+              Forgot password?
+            </Link>
+          </div>
           <Input
+            id="login-password"
             type="password"
             required
-            minLength={6}
             value={password}
             onChange={(event) => setPassword(event.target.value)}
-            autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
+            autoComplete="current-password"
             placeholder="At least 6 characters"
           />
-        </label>
+        </div>
 
         {error && (
           <Alert tone="error" role="alert">
             {error}
-          </Alert>
-        )}
-        {notice && (
-          <Alert tone="success" role="status">
-            {notice}
+            {unverifiedEmail && (
+              <>
+                {' '}
+                <Link
+                  href={authUrl('/verify-email', { email: unverifiedEmail, next })}
+                  className="font-medium underline underline-offset-2"
+                >
+                  Verify your email
+                </Link>
+              </>
+            )}
           </Alert>
         )}
 
         <Button type="submit" variant="primary" size="block" disabled={submitting || !configured}>
-          {submitting
-            ? 'Working…'
-            : mode === 'signin'
-              ? 'Sign in'
-              : 'Create account'}
+          {submitting ? 'Signing in…' : 'Sign in'}
         </Button>
       </Card>
-
-      <p className="mt-4 text-center text-sm text-subtle">
-        {mode === 'signin' ? 'No account yet?' : 'Already registered?'}{' '}
-        <Button
-          variant="link"
-          size="inline"
-          onClick={() => {
-            setMode(mode === 'signin' ? 'signup' : 'signin');
-            setError(null);
-            setNotice(null);
-          }}
-        >
-          {mode === 'signin' ? 'Create one' : 'Sign in'}
-        </Button>
-      </p>
-    </div>
+    </AuthLayout>
   );
 }
+

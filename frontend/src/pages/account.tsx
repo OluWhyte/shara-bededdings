@@ -13,6 +13,36 @@ import { useAuth } from '@/lib/auth';
 
 type Section = 'overview' | 'profile' | 'address';
 
+type AddressForm = {
+  line1: string;
+  line2: string;
+  city: string;
+  region: string;
+  postalCode: string;
+  country: string;
+};
+
+const EMPTY_ADDRESS_FORM: AddressForm = {
+  line1: '',
+  line2: '',
+  city: '',
+  region: '',
+  postalCode: '',
+  country: ''
+};
+
+function addressFormFromProfile(profile: Profile | null): AddressForm {
+  const saved = profile?.address;
+  return {
+    line1: saved?.line1 ?? '',
+    line2: saved?.line2 ?? '',
+    city: saved?.city ?? '',
+    region: saved?.region ?? '',
+    postalCode: saved?.postal_code ?? '',
+    country: saved?.country ?? ''
+  };
+}
+
 const NAV_ITEMS: { id: Section; label: string; icon: React.ReactNode }[] = [
   {
     id: 'overview',
@@ -51,11 +81,10 @@ export default function AccountPage() {
   const [section, setSection] = useState<Section>('overview');
 
   const [me, setMe] = useState<Me | null>(null);
-  const [fullName, setFullName] = useState('');
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
   const [phone, setPhone] = useState('');
-  const [address, setAddress] = useState('');
-  const [city, setCity] = useState('');
-  const [state, setState] = useState('');
+  const [addressForm, setAddressForm] = useState<AddressForm>(EMPTY_ADDRESS_FORM);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -67,8 +96,10 @@ export default function AccountPage() {
     try {
       const data = await authedFetch<Me>('/api/me');
       setMe(data);
-      setFullName(data.profile?.full_name ?? '');
+      setFirstName(data.profile?.first_name ?? '');
+      setLastName(data.profile?.last_name ?? '');
       setPhone(data.profile?.phone ?? '');
+      setAddressForm(addressFormFromProfile(data.profile));
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not load your account.');
     } finally {
@@ -77,24 +108,31 @@ export default function AccountPage() {
   }, [authedFetch]);
 
   useEffect(() => {
-    if (!user) { setMe(null); return; }
+    if (!user) {
+      setMe(null);
+      setAddressForm(EMPTY_ADDRESS_FORM);
+      return;
+    }
     void load();
   }, [user, load]);
 
   async function saveProfile(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null); setNotice(null);
-    const name = fullName.trim();
-    if (!name) { setError('Enter your full name.'); return; }
+    const first = firstName.trim();
+    const last = lastName.trim();
+    if (!first) { setError('Enter your first name.'); return; }
+    if (!last) { setError('Enter your surname.'); return; }
     setSaving(true);
     try {
       await authedFetch<Profile>('/api/me', {
         method: 'PUT',
-        body: JSON.stringify({ full_name: name, phone: phone.trim() }),
+        body: JSON.stringify({ first_name: first, last_name: last, phone: phone.trim() }),
       });
       const fresh = await authedFetch<Me>('/api/me');
       setMe(fresh);
-      setFullName(fresh.profile?.full_name ?? name);
+      setFirstName(fresh.profile?.first_name ?? first);
+      setLastName(fresh.profile?.last_name ?? last);
       setPhone(fresh.profile?.phone ?? phone.trim());
       setNotice('Profile updated.');
     } catch (caught) {
@@ -107,14 +145,42 @@ export default function AccountPage() {
   async function saveAddress(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null); setNotice(null);
-    if (!address.trim()) { setError('Enter your street address.'); return; }
+    const line1 = addressForm.line1.trim();
+    const line2 = addressForm.line2.trim();
+    const city = addressForm.city.trim();
+    const region = addressForm.region.trim();
+    const postalCode = addressForm.postalCode.trim();
+    const country = addressForm.country.trim();
+    if (!line1) { setError('Enter your street address.'); return; }
+    if (!city) { setError('Enter your city.'); return; }
+    if (!country) { setError('Enter your country.'); return; }
     setSaving(true);
-    // Address saved locally for now — API extension needed for full persistence
-    setTimeout(() => {
+    try {
+      await authedFetch<Profile>('/api/me', {
+        method: 'PUT',
+        body: JSON.stringify({
+          address: {
+            line1,
+            line2: line2 || null,
+            city,
+            region: region || null,
+            postal_code: postalCode || null,
+            country
+          }
+        })
+      });
+      const fresh = await authedFetch<Me>('/api/me');
+      setMe(fresh);
+      setAddressForm(addressFormFromProfile(fresh.profile));
       setNotice('Address saved.');
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Could not save your address.');
+    } finally {
       setSaving(false);
-    }, 400);
+    }
   }
+
+  const savedAddress = me?.profile?.address ?? null;
 
   if (authLoading) return <Skeleton className="mx-auto h-64 max-w-5xl" />;
 
@@ -227,10 +293,16 @@ export default function AccountPage() {
                   </Card>
                   <Card className="p-5">
                     <h2 className="text-xs font-semibold uppercase tracking-wide text-faint">Address book</h2>
-                    {address ? (
+                    {savedAddress ? (
                       <>
-                        <p className="mt-3 text-sm text-muted">{address}</p>
-                        {city && <p className="text-sm text-muted">{city}{state ? `, ${state}` : ''}</p>}
+                        <p className="mt-3 text-sm text-muted">{savedAddress.line1}</p>
+                        {savedAddress.line2 && <p className="text-sm text-muted">{savedAddress.line2}</p>}
+                        <p className="text-sm text-muted">
+                          {[savedAddress.city, savedAddress.region, savedAddress.postal_code]
+                            .filter(Boolean)
+                            .join(', ')}
+                        </p>
+                        <p className="text-sm text-muted">{savedAddress.country}</p>
                       </>
                     ) : (
                       <p className="mt-3 text-sm text-subtle">No default address saved yet.</p>
@@ -240,7 +312,7 @@ export default function AccountPage() {
                       onClick={() => setSection('address')}
                       className="mt-3 text-xs font-medium text-[#5a1a2a] hover:underline"
                     >
-                      {address ? 'Edit address →' : 'Add address →'}
+                      {savedAddress ? 'Edit address →' : 'Add address →'}
                     </button>
                   </Card>
                   <Card className="flex flex-col p-5">
@@ -270,10 +342,16 @@ export default function AccountPage() {
                 <Skeleton className="h-64" />
               ) : (
                 <Card as="form" onSubmit={(e) => void saveProfile(e)} className="space-y-4 p-5 sm:p-6">
-                  <label className={fieldLabelClass}>
-                    Full name
-                    <Input required value={fullName} onChange={(e) => setFullName(e.target.value)} autoComplete="name" placeholder="Ada Obi" />
-                  </label>
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <label className={fieldLabelClass}>
+                      First name
+                      <Input required value={firstName} onChange={(e) => setFirstName(e.target.value)} autoComplete="given-name" placeholder="Ada" />
+                    </label>
+                    <label className={fieldLabelClass}>
+                      Surname
+                      <Input required value={lastName} onChange={(e) => setLastName(e.target.value)} autoComplete="family-name" placeholder="Obi" />
+                    </label>
+                  </div>
                   <label className={fieldLabelClass}>
                     Phone (optional)
                     <Input value={phone} onChange={(e) => setPhone(e.target.value)} autoComplete="tel" placeholder="+234 800 000 0000" />
@@ -296,19 +374,66 @@ export default function AccountPage() {
             <div>
               <h1 className="mb-5 text-xl font-semibold text-ink">Address book</h1>
               <Card as="form" onSubmit={(e) => void saveAddress(e)} className="space-y-4 p-5 sm:p-6">
-                <p className="text-sm text-subtle">Your default delivery address is used to pre-fill checkout.</p>
+                <p className="text-sm text-subtle">
+                  Your default delivery address is saved to your account and pre-fills checkout. You can still edit it in checkout for an individual order.
+                </p>
                 <label className={fieldLabelClass}>
-                  Street address
-                  <Input required value={address} onChange={(e) => setAddress(e.target.value)} autoComplete="street-address" placeholder="12 Adesanya Street" />
+                  Address line 1
+                  <Input
+                    required
+                    value={addressForm.line1}
+                    onChange={(e) => setAddressForm((current) => ({ ...current, line1: e.target.value }))}
+                    autoComplete="address-line1"
+                    placeholder="12 Adesanya Street"
+                  />
+                </label>
+                <label className={fieldLabelClass}>
+                  Address line 2 (optional)
+                  <Input
+                    value={addressForm.line2}
+                    onChange={(e) => setAddressForm((current) => ({ ...current, line2: e.target.value }))}
+                    autoComplete="address-line2"
+                    placeholder="Flat 3"
+                  />
                 </label>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <label className={fieldLabelClass}>
                     City
-                    <Input value={city} onChange={(e) => setCity(e.target.value)} autoComplete="address-level2" placeholder="Osogbo" />
+                    <Input
+                      required
+                      value={addressForm.city}
+                      onChange={(e) => setAddressForm((current) => ({ ...current, city: e.target.value }))}
+                      autoComplete="address-level2"
+                      placeholder="Osogbo"
+                    />
                   </label>
                   <label className={fieldLabelClass}>
-                    State
-                    <Input value={state} onChange={(e) => setState(e.target.value)} autoComplete="address-level1" placeholder="Osun" />
+                    State / region (optional)
+                    <Input
+                      value={addressForm.region}
+                      onChange={(e) => setAddressForm((current) => ({ ...current, region: e.target.value }))}
+                      autoComplete="address-level1"
+                      placeholder="Osun"
+                    />
+                  </label>
+                  <label className={fieldLabelClass}>
+                    Postal code (optional)
+                    <Input
+                      value={addressForm.postalCode}
+                      onChange={(e) => setAddressForm((current) => ({ ...current, postalCode: e.target.value }))}
+                      autoComplete="postal-code"
+                      placeholder="230001"
+                    />
+                  </label>
+                  <label className={fieldLabelClass}>
+                    Country
+                    <Input
+                      required
+                      value={addressForm.country}
+                      onChange={(e) => setAddressForm((current) => ({ ...current, country: e.target.value }))}
+                      autoComplete="country-name"
+                      placeholder="Nigeria"
+                    />
                   </label>
                 </div>
                 <Button type="submit" variant="primary" size="cta" disabled={saving}>

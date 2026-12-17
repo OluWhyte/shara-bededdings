@@ -29,7 +29,20 @@ decides every row. The single write path into `orders`/`order_items` is the
   orders/reviews, admin products (with `image` + `images` gallery uploads) and
   orders.
 - Storefront pages: `/`, `/product/[slug]`, `/cart`, `/checkout`, `/orders`,
-  `/admin`, `/login`, `/size-guide`, `/care`.
+  `/account`, `/login`, `/signup`, `/verify-email`, `/forgot-password`,
+  `/reset-password`, `/admin`, `/admin/login`, `/size-guide`, `/care`.
+- Customer/admin auth is email + password with **8-digit OTP** verification and
+  password recovery (no email links). `?next=` carries `/cart`, `/checkout` or
+  `/account` through login → signup → verify; default is `/account`.
+- Signup asks for first name and surname separately (stored in
+  `profiles.first_name` / `last_name`; `full_name` is generated) and uses one
+  password field with a reveal/hide eye.
+- The account address book persists one default delivery address on
+  `profiles.address` (JSONB via `PUT /api/me`). Checkout pre-fills it, leaves
+  every field editable for that order, and can save checkout edits back to the
+  address book by default.
+- `supabase/config.toml` enables confirmations and `otp_length = 8`; OTP email
+  templates live in `supabase/templates/` for install after custom SMTP is set up.
 - `npm test` covers API helpers (UUID, search sanitising, product payload
   parsing, storage path parsing) and SQL invariants; `npm run typecheck` and
   `npm run build` in `frontend/` pass.
@@ -42,7 +55,9 @@ decides every row. The single write path into `orders`/`order_items` is the
 2. Replace `DEV-` products with real stock and photos via `/admin`.
 3. Deploy API (repo root) and storefront (`frontend/`) to Vercel.
 4. Email notifications and SSR/ISR for SEO.
-5. Remove the `dev.*` test accounts and re-enable email confirmation.
+5. Remove the `dev.*` test accounts, then configure custom SMTP and install the
+   OTP templates from `supabase/templates/` (signup/recovery are OTP-only; the
+   built-in sender sends links to team members only).
 
 See [README.md](./README.md), [AdminPanel.md](./AdminPanel.md) and
 [SUPABASE_SETUP.md](./SUPABASE_SETUP.md) for details.

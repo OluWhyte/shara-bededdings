@@ -10,6 +10,7 @@ const app = require('../server');
 const {
   isUuid,
   ilikeValue,
+  parseProfileAddress,
   parseProductPayload,
   parseHomepageSections,
   withProductSections,
@@ -640,4 +641,40 @@ test('storagePathFromPublicUrl extracts the object path only for our bucket', ()
   );
   assert.equal(storagePathFromPublicUrl('https://example.com/other-bucket/photo.jpg'), null);
   assert.equal(storagePathFromPublicUrl(null), null);
+});
+
+test('parseProfileAddress trims, validates and normalises saved delivery addresses', () => {
+  assert.deepEqual(
+    parseProfileAddress({
+      line1: '  12 Adeola Street ',
+      line2: '  ',
+      city: ' Lagos ',
+      region: 'Lagos',
+      postal_code: ' 100001 ',
+      country: ' Nigeria ',
+      hacker: 'ignored'
+    }),
+    {
+      value: {
+        line1: '12 Adeola Street',
+        line2: null,
+        city: 'Lagos',
+        region: 'Lagos',
+        postal_code: '100001',
+        country: 'Nigeria'
+      }
+    }
+  );
+
+  assert.deepEqual(parseProfileAddress(null), { value: null });
+  assert.equal(parseProfileAddress('street').error, 'Address must be an object');
+  assert.equal(parseProfileAddress([]).error, 'Address must be an object');
+  assert.equal(parseProfileAddress({ line1: '12 Adeola Street', city: 'Lagos' }).error, 'Country is required');
+  assert.equal(parseProfileAddress({ line1: '12 Adeola Street', country: 'Nigeria' }).error, 'City is required');
+  assert.equal(parseProfileAddress({ line1: ' ', city: 'Lagos', country: 'Nigeria' }).error, 'Address line 1 is required');
+  assert.match(parseProfileAddress({ line1: 12, city: 'Lagos', country: 'Nigeria' }).error, /must be text/);
+  assert.match(
+    parseProfileAddress({ line1: 'x'.repeat(201), city: 'Lagos', country: 'Nigeria' }).error,
+    /200 characters or fewer/
+  );
 });

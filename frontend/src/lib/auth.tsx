@@ -11,7 +11,80 @@ import type { Session, User } from '@supabase/supabase-js';
 import { ApiError, apiFetch } from './api';
 import { getSupabase, isSupabaseConfigured } from './supabase';
 
-type SignUpResult = { needsConfirmation: boolean };
+/** Must match `auth.email.otp_length` in supabase/config.toml. */
+export const AUTH_OTP_LENGTH = 8;
+/** Matches the project's `auth.email.max_frequency` (one email per minute). */
+export const AUTH_RESEND_COOLDOWN_SECONDS = 60;
+
+export type AuthErrorCode =
+  | 'invalid_credentials'
+  | 'email_not_confirmed'
+  | 'user_exists'
+  | 'weak_password'
+  | 'invalid_otp'
+  | 'rate_limit'
+  | 'invalid_email'
+  | 'unknown';
+
+export class AuthFlowError extends Error {
+  readonly code: AuthErrorCode;
+
+  constructor(message: string, code: AuthErrorCode = 'unknown') {
+    super(message);
+    this.name = 'AuthFlowError';
+    this.code = code;
+  }
+}
+
+type SupabaseAuthError = { message: string; code?: string };
+
+export function friendlyAuthError(error: string | SupabaseAuthError): AuthFlowError {
+  const message = typeof error === 'string' ? error : error.message;
+  const code = typeof error === 'string' ? '' : (error.code ?? '');
+  const haystack = `${code} ${message}`.toLowerCase();
+
+  if (/email_not_confirmed|email not confirmed/.test(haystack)) {
+    return new AuthFlowError('Verify your email address first.', 'email_not_confirmed');
+  }
+  if (/invalid_credentials|invalid login credentials/.test(haystack)) {
+    return new AuthFlowError('Wrong email or password.', 'invalid_credentials');
+  }
+  if (/user_already_exists|email_exists|user already registered|already been registered/.test(haystack)) {
+    return new AuthFlowError('That email already has an account.', 'user_exists');
+  }
+  if (/weak_password|password should be at least|password.*too weak/.test(haystack)) {
+    return new AuthFlowError('Use a password of at least 6 characters.', 'weak_password');
+  }
+  if (
+    /over_email_send_rate_limit|over_request_rate_limit|email rate limit exceeded|rate limit|for security purposes, you can only request this after|too many requests/.test(
+      haystack
+    )
+  ) {
+    return new AuthFlowError(
+      'Too many requests. Wait a minute before trying again.',
+      'rate_limit'
+    );
+  }
+  if (
+    /otp_expired|invalid_otp|token has expired|invalid token|invalid otp|expired.*code|code.*expired/.test(
+      haystack
+    )
+  ) {
+    return new AuthFlowError(
+      'That code is incorrect or has expired. Request a new one.',
+      'invalid_otp'
+    );
+  }
+  if (/email_address_invalid|invalid email|unable to validate email|email address.*invalid/.test(haystack)) {
+    return new AuthFlowError('Enter a valid email address.', 'invalid_email');
+  }
+  if (/signups? (are )?(not allowed|disabled)/.test(haystack)) {
+    return new AuthFlowError('New sign-ups are currently disabled.', 'unknown');
+  }
+  return new AuthFlowError(message || 'Something went wrong. Please try again.');
+}
+
+type SignUpResult = { needsConfirmation: boolean; existingAccount: boolean };
 
 type AuthValue = {
   session: Session | null;
@@ -22,21 +95,28 @@ type AuthValue = {
   loading: boolean;
   configured: boolean;
   signIn: (email: string, password: string) => Promise<void>;
-  signUp: (email: string, password: string, fullName?: string) => Promise<SignUpResult>;
+  signUp: (
+    email: string,
+    password: string,
+    firstName?: string,
+    lastName?: string
+  ) => Promise<SignUpResult>;
+  /** Verifies the 8-digit code sent after sign-up and starts the session. */
+  verifySignupOtp: (email: string, token: string) => Promise<void>;
+  /** Sends a fresh sign-up verification OTP email. */
+  resendSignupOtp: (email: string) => Promise<void>;
+  /** Sends a password-recovery OTP email. */
+  requestPasswordReset: (email: string) => Promise<void>;
+  /** Verifies a recovery code and starts a short-lived recovery session. */
+  verifyRecoveryOtp: (email: string, token: string) => Promise<void>;
+  /** Sets a new password for the currently recovered user. */
+  updatePassword: (password: string) => Promise<void>;
   signOut: () => Promise<void>;
   /** Calls the API with the current access token, refreshing it once on 401. */
   authedFetch: <T>(path: string, init?: RequestInit) => Promise<T>;
 };
 
 const AuthContext = createContext<AuthValue | null>(null);
-
-function friendlyAuthError(message: string): string {
-  if (/invalid login credentials/i.test(message)) return 'Wrong email or password.';
-  if (/email not confirmed/i.test(message)) return 'Confirm your email address first.';
-  if (/user already registered/i.test(message)) return 'That email already has an account.';
-  if (/password should be at least/i.test(message)) return 'Use a password of at least 6 characters.';
-  return message;
-}
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
@@ -72,22 +152,68 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signIn = useCallback(async (email: string, password: string) => {
     const { error } = await getSupabase().auth.signInWithPassword({ email, password });
-    if (error) throw new Error(friendlyAuthError(error.message));
+    if (error) throw friendlyAuthError(error);
   }, []);
 
   const signUp = useCallback(
-    async (email: string, password: string, fullName?: string): Promise<SignUpResult> => {
+    async (
+      email: string,
+      password: string,
+      firstName?: string,
+      lastName?: string
+    ): Promise<SignUpResult> => {
+      const metadata: Record<string, string> = {};
+      if (firstName) metadata.first_name = firstName;
+      if (lastName) metadata.last_name = lastName;
       const { data, error } = await getSupabase().auth.signUp({
         email,
         password,
-        options: fullName ? { data: { full_name: fullName } } : undefined
+        options: Object.keys(metadata).length > 0 ? { data: metadata } : undefined
       });
-      if (error) throw new Error(friendlyAuthError(error.message));
-      // With "Confirm email" enabled Supabase returns a user but no session.
-      return { needsConfirmation: !data.session };
+      if (error) throw friendlyAuthError(error);
+      // With email confirmation enabled, a new signup returns a user but no
+      // session. For an email that already has a confirmed account Supabase
+      // deliberately returns a user with no identities instead of an error.
+      const existingAccount = Boolean(
+        !data.session && data.user?.identities && data.user.identities.length === 0
+      );
+      return { needsConfirmation: !data.session, existingAccount };
     },
     []
   );
+
+  const verifySignupOtp = useCallback(async (email: string, token: string) => {
+    const { error } = await getSupabase().auth.verifyOtp({
+      email,
+      token,
+      type: 'email'
+    });
+    if (error) throw friendlyAuthError(error);
+  }, []);
+
+  const resendSignupOtp = useCallback(async (email: string) => {
+    const { error } = await getSupabase().auth.resend({ type: 'signup', email });
+    if (error) throw friendlyAuthError(error);
+  }, []);
+
+  const requestPasswordReset = useCallback(async (email: string) => {
+    const { error } = await getSupabase().auth.resetPasswordForEmail(email);
+    if (error) throw friendlyAuthError(error);
+  }, []);
+
+  const verifyRecoveryOtp = useCallback(async (email: string, token: string) => {
+    const { error } = await getSupabase().auth.verifyOtp({
+      email,
+      token,
+      type: 'recovery'
+    });
+    if (error) throw friendlyAuthError(error);
+  }, []);
+
+  const updatePassword = useCallback(async (password: string) => {
+    const { error } = await getSupabase().auth.updateUser({ password });
+    if (error) throw friendlyAuthError(error);
+  }, []);
 
   const signOut = useCallback(async () => {
     const { error } = await getSupabase().auth.signOut();
@@ -128,10 +254,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       configured: isSupabaseConfigured,
       signIn,
       signUp,
+      verifySignupOtp,
+      resendSignupOtp,
+      requestPasswordReset,
+      verifyRecoveryOtp,
+      updatePassword,
       signOut,
       authedFetch
     };
-  }, [session, loading, signIn, signUp, signOut, authedFetch]);
+  }, [
+    session,
+    loading,
+    signIn,
+    signUp,
+    verifySignupOtp,
+    resendSignupOtp,
+    requestPasswordReset,
+    verifyRecoveryOtp,
+    updatePassword,
+    signOut,
+    authedFetch
+  ]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

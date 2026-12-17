@@ -10,3 +10,5 @@ next-env.d.ts
 
 # Next 16 regenerates this on every dev/build run; project notes live in README.md.
 AGENTS.md
+.vercel
+.env*

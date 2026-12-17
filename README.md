@@ -328,6 +328,12 @@ milliseconds.
 trailing slash). Without it the storefront falls back to
 `http://localhost:3001` and every request fails in the browser.
 
+Do **not** point `NEXT_PUBLIC_API_URL` at the storefront's own domain
+(`https://<storefront>.vercel.app`): that deployment only serves Next.js pages,
+so every `/api/*` request returns an HTML 404 from Next.js. Because
+`NEXT_PUBLIC_*` values are baked in at build time, changing the variable requires
+a fresh storefront redeploy.
+
 CORS needs no configuration on either side: the API answers with
 `Access-Control-Allow-Origin: *` and authentication uses a bearer token rather
 than cookies, so no credentials are sent.

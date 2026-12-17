@@ -6,6 +6,7 @@ import ProductCard from '@/components/ProductCard';
 import ProductCardSkeleton from '@/components/ProductCardSkeleton';
 import SmartLink from '@/components/SmartLink';
 import Alert from '@/components/ui/Alert';
+import Button from '@/components/ui/Button';
 import FilterPill from '@/components/ui/FilterPill';
 import {
   API_BASE_URL,
@@ -35,6 +36,7 @@ export default function HomePage() {
   );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
   const [searchInput, setSearchInput] = useState('');
 
   const carouselRef = useRef<HTMLDivElement>(null);
@@ -98,7 +100,7 @@ export default function HomePage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [reloadKey]);
 
   function submitSearch() {
     const term = searchInput.trim();
@@ -220,11 +222,22 @@ export default function HomePage() {
 
       {error && (
         <Alert tone="error" role="alert" className="mb-6">
-          <p className="font-medium">The catalogue could not be loaded.</p>
+          <p className="font-medium">We couldn&apos;t load the catalogue.</p>
           <p className="mt-1 break-words">{error}</p>
-          <p className="mt-2 break-words text-danger-600/80">
-            API base: <code className="font-mono break-all">{API_BASE_URL}</code>
-          </p>
+          {process.env.NODE_ENV !== 'production' && (
+            <p className="mt-2 break-words text-danger-600/80">
+              API base: <code className="font-mono break-all">{API_BASE_URL}</code>
+            </p>
+          )}
+          <Button
+            type="button"
+            variant="secondary"
+            size="xs"
+            className="mt-3"
+            onClick={() => setReloadKey((value) => value + 1)}
+          >
+            Try again
+          </Button>
         </Alert>
       )}
 

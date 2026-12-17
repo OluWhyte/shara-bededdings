@@ -8,6 +8,12 @@ export const API_BASE_URL = (
   process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'
 ).replace(/\/+$/, '');
 
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const UNAVAILABLE_MESSAGE = 'The store is temporarily unavailable. Please try again shortly.';
+const NETWORK_ERROR_MESSAGE =
+  'We could not reach the store. Check your connection and try again.';
+const GENERIC_ERROR_MESSAGE = 'Something went wrong. Please try again.';
+
 export const CURRENCY_OPTIONS = [
   { value: 'NGN', label: 'Nigerian Naira (NGN)', symbol: '₦' },
   { value: 'USD', label: 'US Dollar (USD)', symbol: '$' }
@@ -284,11 +290,23 @@ export class ApiError extends Error {
 function errorMessage(body: unknown, status: number): string {
   if (body && typeof body === 'object' && 'error' in body) {
     const value = (body as { error: unknown }).error;
-    if (typeof value === 'string' && value.trim()) return value;
+    if (typeof value === 'string' && value.trim()) {
+      const message = value.trim();
+      // Express's catch-all route message is a deployment diagnostic, not copy
+      // for shoppers. Hide it in production; keep it visible during development.
+      if (!IS_PRODUCTION || !/^No route for /i.test(message)) return message;
+    }
   }
   if (status === 401) return 'Please sign in to continue.';
   if (status === 403) return 'You do not have permission to do that.';
-  return `Request failed (HTTP ${status}).`;
+  if (status === 404) {
+    return IS_PRODUCTION
+      ? UNAVAILABLE_MESSAGE
+      : `API route not found (HTTP 404). Check that NEXT_PUBLIC_API_URL points at the API deployment (${API_BASE_URL}).`;
+  }
+  if (status === 429) return 'Too many requests. Please wait a moment and try again.';
+  if (status >= 500) return IS_PRODUCTION ? UNAVAILABLE_MESSAGE : `Request failed (HTTP ${status}).`;
+  return IS_PRODUCTION ? GENERIC_ERROR_MESSAGE : `Request failed (HTTP ${status}).`;
 }
 
 /**
@@ -311,8 +329,13 @@ export async function apiFetch<T>(
   try {
     response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers });
   } catch {
+    if (!IS_PRODUCTION) {
+      console.error(`Could not reach the API at ${API_BASE_URL}${path}.`);
+    }
     throw new ApiError(
-      `Cannot reach the API at ${API_BASE_URL}. Is it running (npm run dev in the repo root)?`,
+      IS_PRODUCTION
+        ? NETWORK_ERROR_MESSAGE
+        : `Cannot reach the API at ${API_BASE_URL}. Is it running (npm run dev in the repo root)?`,
       0
     );
   }
@@ -328,6 +351,19 @@ export async function apiFetch<T>(
   }
 
   if (!response.ok) {
+    // A Next.js/Vercel HTML 404 here almost always means NEXT_PUBLIC_API_URL
+    // points at the storefront deployment instead of the API project.
+    if (
+      IS_PRODUCTION &&
+      response.status === 404 &&
+      typeof body === 'string' &&
+      /<!doctype html/i.test(body)
+    ) {
+      console.error(
+        `[api] ${path} returned an HTML 404 from ${API_BASE_URL}. ` +
+          'NEXT_PUBLIC_API_URL should point at the API Vercel project, not the storefront.'
+      );
+    }
     throw new ApiError(errorMessage(body, response.status), response.status, body);
   }
 

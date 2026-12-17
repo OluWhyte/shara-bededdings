@@ -96,7 +96,7 @@ export default function AdminDashboardPage() {
           {error}
         </Alert>
       )}
-      <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="mt-6 grid grid-cols-2 gap-4 xl:grid-cols-4">
         <StatCard
           label="Products"
           value={String(products.length)}

@@ -72,10 +72,6 @@ export default function AdminLoginPage() {
             Administrator access
           </p>
           <h1 className="mt-3 text-2xl font-semibold tracking-tight">Admin sign-in</h1>
-          <p className="mt-1 text-sm text-faint">
-            Restricted to staff accounts. Administrator access is granted in the database, not
-            here.
-          </p>
         </div>
         {loading ? (
           <Skeleton tone="dark" className="h-64" />

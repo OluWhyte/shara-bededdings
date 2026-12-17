@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import Head from 'next/head';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
@@ -14,7 +14,7 @@ type Props = {
 };
 
 const NAV_ITEMS = [
-  { href: '/admin/dashboard', label: 'Overview' },
+  { href: '/admin/dashboard', label: 'Dashboard' },
   { href: '/admin/products', label: 'Products' },
   { href: '/admin/orders', label: 'Orders' },
   { href: '/admin/delivery', label: 'Delivery fee' },
@@ -23,8 +23,8 @@ const NAV_ITEMS = [
 
 function navClass(active: boolean): string {
   return active
-    ? 'flex shrink-0 items-center gap-2 rounded-control bg-ink px-2.5 py-2 text-sm font-medium text-white sm:px-3'
-    : 'flex shrink-0 items-center gap-2 rounded-control px-2.5 py-2 text-sm font-medium text-muted hover:bg-canvas hover:text-ink sm:px-3';
+    ? 'flex items-center gap-2 rounded-control bg-ink px-3 py-2 text-sm font-medium text-white'
+    : 'flex items-center gap-2 rounded-control px-3 py-2 text-sm font-medium text-muted hover:bg-canvas hover:text-ink';
 }
 
 function NavIcon({ href }: { href: string }) {
@@ -84,14 +84,78 @@ function NavIcon({ href }: { href: string }) {
   );
 }
 
-/**
- * Shell for every signed-in admin page: its own dark admin header (never the
- * storefront Nav) plus a side navigation. Non-admins are sent to /admin/login
- * before any admin UI is rendered; the API and RLS reject them independently.
- */
+function SidebarContent({
+  pathname,
+  isActive,
+  onNavigate,
+  onSignOut
+}: {
+  pathname: string;
+  isActive: (href: string) => boolean;
+  onNavigate?: () => void;
+  onSignOut: () => void;
+}) {
+  return (
+    <nav className="flex flex-col gap-1 p-3">
+      <p className="px-3 pb-2 pt-1 text-[11px] font-semibold uppercase tracking-wider text-faint">
+        Manage
+      </p>
+      {NAV_ITEMS.map((item) => (
+        <Link
+          key={item.href}
+          href={item.href}
+          className={navClass(isActive(item.href))}
+          onClick={onNavigate}
+        >
+          <NavIcon href={item.href} />
+          {item.label}
+        </Link>
+      ))}
+      <div className="mt-4 border-t border-line pt-3 space-y-1">
+        <Link
+          href="/"
+          className="flex items-center gap-2 rounded-control px-3 py-2 text-sm font-medium text-subtle hover:bg-canvas hover:text-ink"
+          onClick={onNavigate}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4 shrink-0" aria-hidden>
+            <path d="M3 10.5 12 4l9 6.5" /><path d="M5 9.5V20h14V9.5" /><path d="M9 20v-6h6v6" />
+          </svg>
+          Storefront
+        </Link>
+        <button
+          type="button"
+          onClick={onSignOut}
+          className="flex w-full items-center gap-2 rounded-control px-3 py-2 text-sm font-medium text-muted hover:bg-canvas hover:text-ink"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4 shrink-0" aria-hidden>
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+            <polyline points="16 17 21 12 16 7" />
+            <line x1="21" y1="12" x2="9" y2="12" />
+          </svg>
+          Sign out
+        </button>
+      </div>
+    </nav>
+  );
+}
+
 export default function AdminLayout({ title, subtitle, actions, children }: Props) {
   const router = useRouter();
   const { user, isAdmin, loading, signOut } = useAuth();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
+  // Close drawer on route change
+  useEffect(() => {
+    setDrawerOpen(false);
+  }, [router.asPath]);
+
+  // Close drawer on Escape
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const handler = (e: KeyboardEvent) => { if (e.key === 'Escape') setDrawerOpen(false); };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, [drawerOpen]);
 
   useEffect(() => {
     if (loading) return;
@@ -115,11 +179,33 @@ export default function AdminLayout({ title, subtitle, actions, children }: Prop
         <title>{`${title} · Admin · Shara Beddings`}</title>
       </Head>
       <div className="min-h-screen bg-canvas text-ink">
+
+        {/* ── Admin header ── */}
         <header className="sticky top-0 z-20 border-b border-sand-800 bg-shell text-white">
           <div className="flex h-16 items-center gap-2 px-3 sm:gap-3 sm:px-6">
+
+            {/* Hamburger — mobile only */}
+            <button
+              type="button"
+              aria-label={drawerOpen ? 'Close menu' : 'Open menu'}
+              aria-expanded={drawerOpen}
+              onClick={() => setDrawerOpen((o) => !o)}
+              className="flex h-9 w-9 items-center justify-center rounded-control text-sand-300 transition-colors hover:bg-sand-800 md:hidden"
+            >
+              {drawerOpen ? (
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-5 w-5" aria-hidden>
+                  <path d="M6 6l12 12M18 6L6 18" />
+                </svg>
+              ) : (
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-5 w-5" aria-hidden>
+                  <path d="M4 7h16M4 12h16M4 17h16" />
+                </svg>
+              )}
+            </button>
+
             <Link
               href="/admin/dashboard"
-              className="flex shrink-0 items-center gap-2 whitespace-nowrap"
+              className="hidden shrink-0 items-center gap-2 whitespace-nowrap md:flex"
             >
               <span className="rounded-control bg-white px-2 py-1.5">
                 <BrandLogo className="h-7 w-auto sm:h-8" alt="" />
@@ -129,7 +215,9 @@ export default function AdminLayout({ title, subtitle, actions, children }: Prop
                 Admin
               </span>
             </Link>
+
             <span className="hidden text-sm text-sand-500 lg:inline">Control panel</span>
+
             <div className="ml-auto flex shrink-0 items-center gap-2 sm:gap-3">
               <Link
                 href="/"
@@ -144,53 +232,67 @@ export default function AdminLayout({ title, subtitle, actions, children }: Prop
               >
                 {user.email}
               </span>
-              <Button
-                variant="dark"
-                size="xs"
-                className="whitespace-nowrap"
-                onClick={() => {
-                  void signOut().then(() => router.push('/admin/login'));
-                }}
-              >
-                Sign out
-              </Button>
             </div>
           </div>
         </header>
 
         <div className="flex">
+
+          {/* ── Desktop sidebar ── */}
           <aside className="hidden w-56 shrink-0 border-r border-line bg-surface md:block">
-            <nav className="sticky top-16 flex max-h-[calc(100vh-4rem)] flex-col gap-1 overflow-y-auto p-3">
-              <p className="px-3 pb-2 pt-1 text-[11px] font-semibold uppercase tracking-wider text-faint">
-                Manage
-              </p>
-              {NAV_ITEMS.map((item) => (
-                <Link key={item.href} href={item.href} className={navClass(isActive(item.href))}>
-                  <NavIcon href={item.href} />
-                  {item.label}
-                </Link>
-              ))}
-              <div className="mt-4 border-t border-line pt-3">
-                <Link
-                  href="/"
-                  className="block rounded-control px-3 py-2 text-sm font-medium text-subtle hover:bg-canvas hover:text-ink"
-                >
-                  ← Storefront
-                </Link>
-              </div>
-            </nav>
+            <div className="sticky top-16 max-h-[calc(100vh-4rem)] overflow-y-auto">
+              <SidebarContent pathname={pathname} isActive={isActive} onSignOut={() => { void signOut().then(() => router.push('/admin/login')); }} />
+            </div>
           </aside>
 
-          <div className="min-w-0 flex-1">
-            <nav className="flex gap-1 overflow-x-auto border-b border-line bg-surface px-2 py-2 sm:px-3 md:hidden">
-              {NAV_ITEMS.map((item) => (
-                <Link key={item.href} href={item.href} className={navClass(isActive(item.href))}>
-                  <NavIcon href={item.href} />
-                  {item.label}
-                </Link>
-              ))}
-            </nav>
+          {/* ── Mobile drawer overlay ── */}
+          {drawerOpen && (
+            <div className="fixed inset-0 z-30 md:hidden">
+              {/* Backdrop */}
+              <div
+                className="absolute inset-0 bg-black/40"
+                onClick={() => setDrawerOpen(false)}
+                aria-hidden
+              />
+              {/* Drawer panel */}
+              <aside className="absolute left-0 top-0 h-full w-64 overflow-y-auto bg-surface shadow-xl">
+                {/* Drawer header with logo */}
+                <div className="flex h-16 items-center justify-between border-b border-line bg-shell px-4">
+                  <Link
+                    href="/admin/dashboard"
+                    className="flex items-center gap-2"
+                    onClick={() => setDrawerOpen(false)}
+                  >
+                    <span className="rounded-control bg-white px-2 py-1">
+                      <BrandLogo className="h-7 w-auto" alt="" />
+                    </span>
+                    <span className="rounded-chip bg-accent px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-shell">
+                      Admin
+                    </span>
+                  </Link>
+                  <button
+                    type="button"
+                    aria-label="Close menu"
+                    onClick={() => setDrawerOpen(false)}
+                    className="flex h-8 w-8 items-center justify-center rounded-control text-sand-300 hover:bg-sand-800"
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4" aria-hidden>
+                      <path d="M6 6l12 12M18 6L6 18" />
+                    </svg>
+                  </button>
+                </div>
+                <SidebarContent
+                  pathname={pathname}
+                  isActive={isActive}
+                  onNavigate={() => setDrawerOpen(false)}
+                  onSignOut={() => { void signOut().then(() => router.push('/admin/login')); }}
+                />
+              </aside>
+            </div>
+          )}
 
+          {/* ── Main content ── */}
+          <div className="min-w-0 flex-1">
             <main className="px-4 py-6 sm:px-8">
               <div className="mx-auto max-w-5xl">
                 <div className="flex flex-wrap items-start justify-between gap-3">

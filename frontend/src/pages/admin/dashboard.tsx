@@ -185,6 +185,13 @@ export default function AdminDashboardPage() {
                 <p className="text-xs text-subtle">Fulfilment and payment status</p>
               </Link>
               <Link
+                href="/admin/users"
+                className="block rounded-control border border-line px-3 py-2.5 hover:border-ink hover:bg-sand-50"
+              >
+                <p className="text-sm font-medium">Manage users</p>
+                <p className="text-xs text-subtle">Accounts, roles and order history</p>
+              </Link>
+              <Link
                 href="/admin/delivery"
                 className="block rounded-control border border-line px-3 py-2.5 hover:border-ink hover:bg-sand-50"
               >

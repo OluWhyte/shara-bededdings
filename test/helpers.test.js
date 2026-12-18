@@ -11,6 +11,7 @@ const {
   isUuid,
   ilikeValue,
   parseProfileAddress,
+  parseProfilePayload,
   parseProductPayload,
   parseHomepageSections,
   withProductSections,
@@ -700,5 +701,41 @@ test('parseProfileAddress trims, validates and normalises saved delivery address
   assert.match(
     parseProfileAddress({ line1: 'x'.repeat(201), city: 'Lagos', country: 'Nigeria' }).error,
     /200 characters or fewer/
+  );
+});
+
+test('parseProfilePayload accepts only supported profile fields', () => {
+  // Shared by PUT /api/me and PUT /api/admin/users/:id. Unknown keys (role,
+  // email, id, ...) are dropped before the update reaches profiles.
+  assert.deepEqual(
+    parseProfilePayload({
+      first_name: ' Ada ',
+      last_name: ' Obi ',
+      phone: ' 0801 ',
+      address: null,
+      role: 'admin',
+      email: 'someone@example.com'
+    }),
+    {
+      updates: {
+        first_name: 'Ada',
+        last_name: 'Obi',
+        phone: '0801',
+        address: null
+      }
+    }
+  );
+
+  // Older clients still send a single full_name.
+  assert.deepEqual(parseProfilePayload({ full_name: 'Ada Chidinma Obi' }), {
+    updates: { first_name: 'Ada', last_name: 'Chidinma Obi' }
+  });
+
+  assert.equal(parseProfilePayload({}).error, 'No supported fields supplied');
+  assert.equal(parseProfilePayload(null).error, 'No supported fields supplied');
+  assert.equal(parseProfilePayload({ address: 'street' }).error, 'Address must be an object');
+  assert.equal(
+    parseProfilePayload({ address: { line1: '12 Adeola Street', city: 'Lagos' } }).error,
+    'Country is required'
   );
 });

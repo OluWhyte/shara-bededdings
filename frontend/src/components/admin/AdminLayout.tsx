@@ -17,6 +17,7 @@ const NAV_ITEMS = [
   { href: '/admin/dashboard', label: 'Dashboard' },
   { href: '/admin/products', label: 'Products' },
   { href: '/admin/orders', label: 'Orders' },
+  { href: '/admin/users', label: 'Users' },
   { href: '/admin/delivery', label: 'Delivery fee' },
   { href: '/admin/landing', label: 'Landing page' }
 ];
@@ -54,6 +55,16 @@ function NavIcon({ href }: { href: string }) {
         <path d="M21 8l-9-5-9 5 9 5 9-5z" />
         <path d="M3 8v8l9 5 9-5V8" />
         <path d="M12 13v8" />
+      </svg>
+    );
+  }
+  if (href === '/admin/users') {
+    return (
+      <svg {...common}>
+        <circle cx="9" cy="8" r="3.5" />
+        <path d="M2.5 20c0-3.6 2.9-6.5 6.5-6.5s6.5 2.9 6.5 6.5" />
+        <path d="M16 4.6a3.5 3.5 0 0 1 0 6.8" />
+        <path d="M17.5 13.7c2.3.6 4 2.7 4 5.3" />
       </svg>
     );
   }

@@ -114,11 +114,45 @@ function parseProfileAddress(raw) {
   return { value: address };
 }
 
+// The profile fields an account owner or an admin may change. Shared by
+// PUT /api/me (own profile) and PUT /api/admin/users/:id (editing a customer)
+// so both paths validate identically. Returns { updates } containing only the
+// supplied, supported columns, or { error }.
+function parseProfilePayload(body) {
+  const raw = body && typeof body === 'object' ? body : {};
+  const updates = {};
+
+  if (typeof raw.first_name === 'string') updates.first_name = raw.first_name.trim();
+  if (typeof raw.last_name === 'string') updates.last_name = raw.last_name.trim();
+  // Backwards compatibility for older clients that still send a single name.
+  if (
+    typeof raw.first_name !== 'string' &&
+    typeof raw.last_name !== 'string' &&
+    typeof raw.full_name === 'string'
+  ) {
+    const parts = raw.full_name.trim().split(/\s+/);
+    updates.first_name = parts[0] || '';
+    updates.last_name = parts.slice(1).join(' ');
+  }
+  if (typeof raw.phone === 'string') updates.phone = raw.phone.trim();
+  if (raw.address !== undefined) {
+    const parsedAddress = parseProfileAddress(raw.address);
+    if (parsedAddress.error) return { error: parsedAddress.error };
+    updates.address = parsedAddress.value;
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return { error: 'No supported fields supplied' };
+  }
+  return { updates };
+}
+
 // Sends a safe error response. The real error is logged server-side; the client
 // gets a stable message instead of raw Postgres/PostgREST text (which can leak
 // table names, constraint names and SQL fragments). Error code 'P0001' is what
 // the SQL functions raise on purpose, so its message is user-facing and passed
-// through as-is.
+// through as-is. '42501' is Postgres insufficient_privilege - the admin SQL
+// helpers raise it for non-admins.
 function fail(res, error, fallback = 'Something went wrong. Please try again.') {
   const code = error && error.code;
   console.error(
@@ -129,6 +163,9 @@ function fail(res, error, fallback = 'Something went wrong. Please try again.') 
   if (res.headersSent) return;
   if (code === 'P0001') {
     return res.status(409).json({ error: error.message });
+  }
+  if (code === '42501') {
+    return res.status(403).json({ error: 'Administrator privileges required' });
   }
   if (code === '23505') {
     return res.status(409).json({ error: 'That value is already in use.' });
@@ -259,6 +296,10 @@ app.get('/', (req, res) => {
         'DELETE /api/admin/products/:id',
         'GET /api/admin/orders',
         'PUT /api/admin/orders/:id/status',
+        'GET /api/admin/users',
+        'GET /api/admin/users/:id',
+        'PUT /api/admin/users/:id',
+        'PUT /api/admin/users/:id/role',
         'DELETE /api/admin/products/:id/images/:imageId',
         'GET /api/admin/landing-content',
         'PUT /api/admin/landing-content'
@@ -761,29 +802,9 @@ app.get('/api/me', requireAuth, async (req, res) => {
 // Update own profile
 app.put('/api/me', requireAuth, async (req, res) => {
   try {
-    const updates = {};
-    if (typeof req.body.first_name === 'string') updates.first_name = req.body.first_name.trim();
-    if (typeof req.body.last_name === 'string') updates.last_name = req.body.last_name.trim();
-    // Backwards compatibility for older clients that still send a single name.
-    if (
-      typeof req.body.first_name !== 'string' &&
-      typeof req.body.last_name !== 'string' &&
-      typeof req.body.full_name === 'string'
-    ) {
-      const parts = req.body.full_name.trim().split(/\s+/);
-      updates.first_name = parts[0] || '';
-      updates.last_name = parts.slice(1).join(' ');
-    }
-    if (typeof req.body.phone === 'string') updates.phone = req.body.phone;
-    if (req.body.address !== undefined) {
-      const parsedAddress = parseProfileAddress(req.body.address);
-      if (parsedAddress.error) {
-        return res.status(400).json({ error: parsedAddress.error });
-      }
-      updates.address = parsedAddress.value;
-    }
-    if (Object.keys(updates).length === 0) {
-      return res.status(400).json({ error: 'No supported fields supplied' });
+    const { updates, error: parseError } = parseProfilePayload(req.body);
+    if (parseError) {
+      return res.status(400).json({ error: parseError });
     }
 
     const { data, error } = await req.db
@@ -2407,6 +2428,135 @@ app.put('/api/admin/orders/:id/status', requireAdmin, async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Admin user management
+// ---------------------------------------------------------------------------
+// Emails, confirmation state and the app_metadata role live in auth.users,
+// which PostgREST cannot read. The API holds no service_role key, so the
+// directory is read through public.admin_list_users() and roles are changed
+// through public.admin_set_user_role(). Both are SECURITY DEFINER and check
+// public.is_admin() inside SQL too, so a non-admin calling the RPC straight
+// through PostgREST gets zero rows / an error instead of account data.
+const USER_ROLES = ['customer', 'admin'];
+
+// All accounts, newest first, with profile details, account status and how
+// many orders each customer has placed. Optional ?search= matches email, name
+// or phone (case-insensitive substring, matched with position() in SQL so
+// `%` and `_` are literal characters).
+app.get('/api/admin/users', requireAdmin, async (req, res) => {
+  try {
+    const search =
+      typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+    const { data, error } = await req.db.rpc('admin_list_users', {
+      p_search: search || null,
+      p_user_id: null
+    });
+    if (error) throw error;
+    res.json(data || []);
+  } catch (error) {
+    fail(res, error);
+  }
+});
+
+// One account with everything they have done: profile, orders (with items and
+// products) and reviews. Profiles and orders are read with the admin's own JWT
+// so the admin RLS policies decide the rows; the RPC only adds the auth.users
+// columns.
+app.get('/api/admin/users/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ error: 'User id must be a UUID' });
+    }
+    const [accountResult, profileResult, ordersResult, reviewsResult] = await Promise.all([
+      req.db.rpc('admin_list_users', { p_search: null, p_user_id: req.params.id }),
+      req.db.from('profiles').select('*').eq('id', req.params.id).maybeSingle(),
+      req.db
+        .from('orders')
+        .select('*, order_items (*, products (id, name, slug))')
+        .eq('user_id', req.params.id)
+        .order('created_at', { ascending: false }),
+      req.db
+        .from('reviews')
+        .select('*, products (id, name, slug)')
+        .eq('user_id', req.params.id)
+        .order('created_at', { ascending: false })
+    ]);
+    if (accountResult.error) throw accountResult.error;
+    if (profileResult.error) throw profileResult.error;
+    if (ordersResult.error) throw ordersResult.error;
+    if (reviewsResult.error) throw reviewsResult.error;
+
+    const account = (accountResult.data || [])[0];
+    if (!account) return res.status(404).json({ error: 'User not found' });
+
+    res.json({
+      user: account,
+      profile: profileResult.data || null,
+      orders: ordersResult.data || [],
+      reviews: reviewsResult.data || []
+    });
+  } catch (error) {
+    fail(res, error);
+  }
+});
+
+// Edit a customer's profile details (name, phone, saved delivery address).
+// The update runs as the admin against the profiles RLS policies, so the
+// database - not just requireAdmin - is what proves the caller may write.
+app.put('/api/admin/users/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ error: 'User id must be a UUID' });
+    }
+    const { updates, error: parseError } = parseProfilePayload(req.body);
+    if (parseError) {
+      return res.status(400).json({ error: parseError });
+    }
+
+    const { data, error } = await req.db
+      .from('profiles')
+      .update(updates)
+      .eq('id', req.params.id)
+      .select()
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'User profile not found' });
+    res.json(data);
+  } catch (error) {
+    fail(res, error);
+  }
+});
+
+// Promote a customer to admin or demote an admin back to customer. Goes
+// through public.admin_set_user_role() because app_metadata lives in
+// auth.users. The user must sign in again before the new claim reaches their
+// token; a session already open keeps the old role until it expires.
+app.put('/api/admin/users/:id/role', requireAdmin, async (req, res) => {
+  try {
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ error: 'User id must be a UUID' });
+    }
+    const body = req.body || {};
+    const role = typeof body.role === 'string' ? body.role.trim().toLowerCase() : '';
+    if (!USER_ROLES.includes(role)) {
+      return res.status(400).json({ error: `role must be one of: ${USER_ROLES.join(', ')}` });
+    }
+    if (req.params.id === req.caller.user.id && role !== 'admin') {
+      return res.status(400).json({ error: 'You cannot remove your own admin role.' });
+    }
+
+    const { data, error } = await req.db.rpc('admin_set_user_role', {
+      p_user_id: req.params.id,
+      p_role: role
+    });
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'User not found' });
+    res.json(data);
+  } catch (error) {
+    fail(res, error);
+  }
+});
+
 // Unknown /api/* path: answer in JSON so a typo does not look like the API is
 // down. Anything else gets Express's default 404.
 app.use('/api', (req, res) => {
@@ -2458,6 +2608,7 @@ module.exports.helpers = {
   isUuid,
   ilikeValue,
   parseProfileAddress,
+  parseProfilePayload,
   normalizeCurrency,
   SUPPORTED_CURRENCIES,
   parseProductPayload,

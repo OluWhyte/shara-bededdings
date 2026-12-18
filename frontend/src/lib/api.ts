@@ -274,6 +274,41 @@ export type Review = {
   created_at: string;
 };
 
+/**
+ * One row from GET /api/admin/users. The auth.user columns (email, role,
+ * confirmation, last sign-in) come from public.admin_list_users(); the rest
+ * is the matching profiles row plus an order count.
+ */
+export type AdminUser = {
+  id: string;
+  email: string | null;
+  role: 'admin' | 'customer' | string;
+  email_confirmed: boolean;
+  created_at: string;
+  last_sign_in_at: string | null;
+  first_name: string;
+  last_name: string;
+  full_name: string;
+  phone: string | null;
+  address: SavedAddress | null;
+  order_count: number;
+  last_order_at: string | null;
+};
+
+/** A review as returned to the admin user-history view (product joined in). */
+export type AdminUserReview = Review & {
+  user_id: string;
+  products?: { id: string; name: string; slug: string } | null;
+};
+
+/** Response from GET /api/admin/users/:id: the account and its history. */
+export type AdminUserDetail = {
+  user: AdminUser;
+  profile: Profile | null;
+  orders: Order[];
+  reviews: AdminUserReview[];
+};
+
 /** An error carrying the HTTP status, so pages can branch on 401/403/404. */
 export class ApiError extends Error {
   readonly status: number;

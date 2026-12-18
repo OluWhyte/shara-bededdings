@@ -345,3 +345,116 @@ grant execute on function public.order_totals(numeric, text) to authenticated;
 
 revoke all on function public.order_delivery_fee(numeric, text) from public, anon;
 grant execute on function public.order_delivery_fee(numeric, text) to authenticated;
+
+-- 15. admin user directory -----------------------------------------------------
+-- The admin panel shows emails, account status and the app_metadata role, all
+-- of which live in auth.users where PostgREST cannot reach. The API keeps its
+-- "no service_role key" rule, so these two SECURITY DEFINER helpers are the
+-- only window into auth.users. Both check public.is_admin() (the signed JWT
+-- claim) themselves and are executable by authenticated only, so a non-admin
+-- gets zero rows / insufficient_privilege instead of another account's data.
+-- Arguments are bound RPC parameters, never concatenated into SQL; the search
+-- term is matched with position() so `%` and `_` are literal characters.
+create or replace function public.admin_list_users(
+  p_search text default null,
+  p_user_id uuid default null
+)
+returns table (
+  id uuid,
+  email text,
+  role text,
+  email_confirmed boolean,
+  created_at timestamptz,
+  last_sign_in_at timestamptz,
+  first_name text,
+  last_name text,
+  full_name text,
+  phone text,
+  address jsonb,
+  order_count bigint,
+  last_order_at timestamptz
+)
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select
+    u.id,
+    u.email::text as email,
+    coalesce(nullif(u.raw_app_meta_data ->> 'role', ''), 'customer') as role,
+    (u.email_confirmed_at is not null) as email_confirmed,
+    u.created_at,
+    u.last_sign_in_at,
+    coalesce(p.first_name, '') as first_name,
+    coalesce(p.last_name, '') as last_name,
+    coalesce(p.full_name, '') as full_name,
+    p.phone,
+    p.address,
+    coalesce(o.order_count, 0) as order_count,
+    o.last_order_at
+  from auth.users u
+  left join public.profiles p on p.id = u.id
+  left join lateral (
+    select count(*) as order_count, max(ord.created_at) as last_order_at
+    from public.orders ord
+    where ord.user_id = u.id
+  ) o on true
+  where public.is_admin()
+    and (p_user_id is null or u.id = p_user_id)
+    and (
+      nullif(btrim(coalesce(p_search, '')), '') is null
+      or position(
+        lower(btrim(p_search)) in lower(
+          coalesce(u.email, '') || ' ' ||
+          coalesce(p.full_name, '') || ' ' ||
+          coalesce(p.phone, '')
+        )
+      ) > 0
+    )
+  order by u.created_at desc;
+$$;
+
+revoke all on function public.admin_list_users(text, uuid) from public, anon;
+grant execute on function public.admin_list_users(text, uuid) to authenticated;
+
+-- Role changes write app_metadata, which is what public.is_admin() reads.
+-- Only an admin may call this, and an admin cannot demote themselves (the last
+-- admin could otherwise lock everyone out of the panel). Returns null when the
+-- id does not exist so the API can answer 404. The new role reaches the user's
+-- token on their next sign-in; a session already open keeps the old claim.
+create or replace function public.admin_set_user_role(p_user_id uuid, p_role text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_role text := lower(btrim(coalesce(p_role, '')));
+  v_email text;
+begin
+  if not public.is_admin() then
+    raise exception 'Administrator privileges required' using errcode = '42501';
+  end if;
+  if v_role not in ('admin', 'customer') then
+    raise exception 'role must be admin or customer' using errcode = 'P0001';
+  end if;
+  if p_user_id = auth.uid() and v_role <> 'admin' then
+    raise exception 'You cannot remove your own admin role.' using errcode = 'P0001';
+  end if;
+
+  update auth.users u
+     set raw_app_meta_data = coalesce(u.raw_app_meta_data, '{}'::jsonb)
+                             || jsonb_build_object('role', v_role)
+   where u.id = p_user_id
+   returning u.email::text into v_email;
+
+  if v_email is null then
+    return null;
+  end if;
+  return jsonb_build_object('id', p_user_id, 'email', v_email, 'role', v_role);
+end;
+$$;
+
+revoke all on function public.admin_set_user_role(uuid, text) from public, anon;
+grant execute on function public.admin_set_user_role(uuid, text) to authenticated;

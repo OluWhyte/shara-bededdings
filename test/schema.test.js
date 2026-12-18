@@ -223,6 +223,30 @@ test('product-page-only fields are optional for the admin', () => {
   assert.match(schema, /alter table public\.products alter column color drop not null;/i);
 });
 
+test('admin user directory functions are SECURITY DEFINER and gated by is_admin()', () => {
+  const start = policies.indexOf('create or replace function public.admin_list_users');
+  assert.ok(start !== -1, 'admin_list_users not found in policies.sql');
+  const section = policies.slice(start);
+
+  assert.match(section, /create or replace function public\.admin_set_user_role\(/i);
+  // auth.users is only reachable through these definer helpers.
+  assert.match(section, /from auth\.users u/i);
+  assert.match(section, /security definer/i);
+  // Both check the signed JWT claim themselves, so a non-admin calling the RPC
+  // straight through PostgREST gets nothing.
+  assert.match(section, /where public\.is_admin\(\)/i);
+  assert.match(section, /if not public\.is_admin\(\) then/i);
+  // An admin cannot demote themselves out of the panel.
+  assert.match(section, /p_user_id = auth\.uid\(\) and v_role <> 'admin'/i);
+  // The search term is matched, never interpolated.
+  assert.match(section, /position\(/i);
+
+  assert.match(policies, /revoke all on function public\.admin_list_users\(text, uuid\) from public, anon/i);
+  assert.match(policies, /grant execute on function public\.admin_list_users\(text, uuid\) to authenticated/i);
+  assert.match(policies, /revoke all on function public\.admin_set_user_role\(uuid, text\) from public, anon/i);
+  assert.match(policies, /grant execute on function public\.admin_set_user_role\(uuid, text\) to authenticated/i);
+});
+
 test('reviews derive verified_purchase and reviewer_name server-side', () => {
   assert.match(schema, /create or replace function public\.reviews_enforce_server_fields\(\)/i);
   assert.match(schema, /new\.verified_purchase := exists/i);

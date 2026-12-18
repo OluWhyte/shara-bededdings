@@ -28,6 +28,12 @@ decides every row. The single write path into `orders`/`order_items` is the
 - 25 API endpoints: public catalogue + search, signed-in profile/cart/totals/
   orders/reviews, admin products (with `image` + `images` gallery uploads) and
   orders.
+- Admin user directory: `/admin/users` searches every account (email, name,
+  phone), opens one account's profile editor, order history and reviews, and
+  promotes/demotes `customer` ↔ `admin`. Backed by
+  `GET/PUT /api/admin/users…` and the `security definer` helpers
+  `public.admin_list_users()` / `public.admin_set_user_role()`, which are the
+  only path to `auth.users` because the API holds no service-role key.
 - Storefront pages: `/`, `/product/[slug]`, `/cart`, `/checkout`, `/orders`,
   `/account`, `/login`, `/signup`, `/verify-email`, `/forgot-password`,
   `/reset-password`, `/admin`, `/admin/login`, `/size-guide`, `/care`.

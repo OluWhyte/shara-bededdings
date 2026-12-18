@@ -18,8 +18,8 @@ The admin functionality has two layers:
   - **`/admin/dashboard`** — overview: product/order/low-stock/paid-revenue
     stats, recent orders, quick actions. All signed-in admin pages share the
     dark admin header (admin badge, storefront link, account email, sign out)
-    and a side navigation (`Overview`, `Products`, `Orders`, `Delivery fee`,
-    `Landing page`).
+    and a side navigation (`Overview`, `Products`, `Orders`, `Users`,
+    `Delivery fee`, `Landing page`).
   - **`/admin/products`** — product create / edit / delete. The form shows only
     what a product card and the homepage need (name, category, short
     description, price, old price, stock, main photo, active/show-on-homepage).
@@ -32,6 +32,14 @@ The admin functionality has two layers:
     product list still has a **Show on homepage** checkbox on every row.
   - **`/admin/orders`** — order status and payment status updates, including the
     delivery fee captured with each order.
+  - **`/admin/users`** — every account (email, name, phone, role, email
+    verification, sign-up date, last sign-in, order count), searchable by email,
+    name or phone. **View details** opens one account: profile editor (name,
+    phone, saved delivery address), order history with items and status badges,
+    the reviews that account wrote, and a role selector to promote a customer to
+    `admin` or demote an admin back to `customer`. A role change reaches the
+    user at their next sign-in, because the role lives in the token claim; an
+    admin cannot change their own role from this screen.
   - **`/admin/delivery`** — edit the delivery fee and optional free-delivery
     threshold for Naira and US Dollars. Saving updates the storefront totals for
     future orders; existing orders keep the fee they were charged.
@@ -220,6 +228,63 @@ Customers cannot call this route (`403`), and RLS blocks a direct
 orders directly: `INSERT` is revoked and the only write path is
 `public.create_order()`.
 
+## Users
+
+Account listings come from `auth.users`, which is not exposed through
+PostgREST, so the email / role / sign-in columns are read through two
+`SECURITY DEFINER` functions in `supabase/policies.sql` section 15
+(`public.admin_list_users` and `public.admin_set_user_role`). Both check
+`public.is_admin()` themselves and are executable only by `authenticated`
+(revoked from `public` and `anon`), so a signed-in non-admin calling them
+through PostgREST gets an error instead of data.
+
+### `GET /api/admin/users`
+
+All accounts, newest first, with optional `?search=` (case-insensitive
+substring of email, first/last name, full name or phone; `%` and `_` are
+matched literally). Each row has `id`, `email`, `role`, `email_confirmed`,
+`created_at`, `last_sign_in_at`, `first_name`, `last_name`, `full_name`,
+`phone`, `address`, `order_count` and `last_order_at`.
+
+### `GET /api/admin/users/:id`
+
+One account split into four keys:
+
+```json
+{
+  "user": { "...": "same shape as a row above" },
+  "profile": { "...": "profiles row, or null" },
+  "orders": [{ "order_items": [{ "products": {} }] }],
+  "reviews": [{ "products": {} }]
+}
+```
+
+`orders` and `reviews` are newest first. `profiles`, `orders` and `reviews` are
+read with the admin's own token so the admin RLS policies decide the rows; only
+the auth columns come from the definer function. Unknown id → `404`, non-UUID →
+`400`.
+
+### `PUT /api/admin/users/:id`
+
+Edits another account's profile — `first_name`, `last_name`, `full_name`
+(legacy clients, split into first/surname), `phone`, `address` (`line1`,
+`line2`, `city`, `region`, `postal_code`, `country`). Same parsing and limits as
+`PUT /api/me` (`parseProfilePayload` in `server.js`); any other key such as
+`role` or `email` is ignored, never written. The update runs as the admin
+against the `profiles` RLS policies.
+
+### `PUT /api/admin/users/:id/role`
+
+```json
+{ "role": "admin" }
+```
+
+`role` must be `customer` or `admin`, anything else → `400`. Setting your own
+role to `customer` is rejected (`400`) so an admin cannot lock themselves out.
+The role is written to `app_metadata.role` and only takes effect on the user's
+next sign-in; an already-open session keeps the previous role until its token
+expires.
+
 ## Delivery settings
 
 Delivery fees and free-delivery thresholds are stored per currency in the
@@ -307,5 +372,6 @@ with a safe message:
 
 1. No payment provider is wired up; orders are created with
    `payment_status = 'pending'` and updated here.
-2. No admin user management in the UI (promote with `scripts/promote-admin.sh`).
-3. No bulk import / CSV upload.
+2. No bulk import / CSV upload.
+3. Account deletion and password resets are not exposed in the panel — use the
+   Supabase dashboard or `scripts/promote-admin.sh` for those.

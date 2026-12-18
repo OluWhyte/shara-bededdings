@@ -118,17 +118,34 @@ There is deliberately **no `service_role` key anywhere**. See
     `schema.sql` carries the same idempotent statements, so a rebuild ends up
     with the new brand too. Logo assets were intentionally left untouched until
     the new artwork arrives.
+13. Admin user directory (applied to the live project on 2026-12-18, section 15 of
+    `policies.sql`): `public.admin_list_users(p_search text, p_user_id uuid)`
+    returns the `auth.users` columns the panel needs (email, role from
+    `raw_app_meta_data`, confirmation, timestamps) joined to the matching
+    profile, order count and last order date; `public.admin_set_user_role(
+    p_user_id uuid, p_role text)` writes `app_metadata.role`. Both are
+    `security definer` with `set search_path = public`, call `public.is_admin()`
+    themselves (refusing self-demotion with `P0001`), and are revoked from
+    `public`/`anon` with execute granted only to `authenticated`. This is how
+    the API reads `auth.users` without a service-role key. The matching UI is
+    `/admin/users`.
 
 ## Security model
 
 The API never holds a privileged database credential. Every request builds a
 Supabase client carrying **the caller's own JWT**, so PostgREST runs it as that
-user and RLS decides every row. The one deliberate exception is
-`public.create_order()` (`security definer`): it is the single write path into
-`orders` and `order_items` now that direct `INSERT` on both tables is revoked.
-It takes the customer from `auth.uid()` (never from an argument), ignores any
-client-supplied totals/status/payment_status, and only `authenticated` may
-execute it.
+user and RLS decides every row. The deliberate exceptions are the
+`security definer` functions:
+
+- `public.create_order()` is the single write path into `orders` and
+  `order_items` now that direct `INSERT` on both tables is revoked. It takes
+  the customer from `auth.uid()` (never from an argument), ignores any
+  client-supplied totals/status/payment_status, and only `authenticated` may
+  execute it.
+- `public.admin_list_users()` and `public.admin_set_user_role()` are the only
+  way the API reaches `auth.users` (email, role claim, sign-in timestamps).
+  Both check `public.is_admin()` inside the function, are executable only by
+  `authenticated`, and refuse to demote the caller's own admin role.
 
 | Identity | How it is established | What RLS allows |
 |---|---|---|
@@ -151,12 +168,19 @@ claim is signed by Supabase Auth, so a user cannot forge or self-assign it.
 The role lives in `app_metadata`, which only Supabase Auth can write — a user
 cannot promote themselves through the API.
 
-Fastest path for a local account:
+Fastest path for a local account (needs it for the *first* admin, since promoting
+from inside the panel requires an admin already):
 
 ```bash
 ./scripts/promote-admin.sh you@example.com
 ./scripts/admin-check.sh you@example.com '<password>'
 ```
+
+After that, an existing admin can promote or demote anyone at **`/admin/users`**
+in the panel — **View details → Role → Update role** — which calls
+`PUT /api/admin/users/:id/role`. An admin cannot change their own role, so the
+last admin cannot be removed. Promotion through the panel needs no shell access
+and no SQL.
 
 Dashboard (equivalent): **Authentication → Users → [user] → Edit → App Metadata**
 

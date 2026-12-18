@@ -78,6 +78,10 @@ AffordableComfort (affordablecomfort.ng)
 - Review system whose "verified purchase" badge is derived from delivered orders
 - Atomic order creation via `public.create_order()`: pricing, stock check and
   decrement, order/item writes and cart clear in one transaction
+- Admin user directory via two `SECURITY DEFINER` helpers,
+  `public.admin_list_users()` and `public.admin_set_user_role()`, both gated by
+  `public.is_admin()` — the API never holds a service-role key, so this is the
+  only way it reads `auth.users`
 - JSON columns for flexible options (selected_options, colour variants)
 
 ## Security Model
@@ -164,6 +168,10 @@ category navigation.
 | `PUT /api/admin/landing-content` | Partial update of landing copy + hero/banner/video images |
 | `GET /api/admin/delivery-settings` | Delivery fee and free-delivery threshold per currency |
 | `PUT /api/admin/delivery-settings` | Partial update of delivery settings (blank threshold clears free delivery) |
+| `GET /api/admin/users` | All accounts (email, role, verification, sign-in, order count); optional `?search=` over email, name and phone |
+| `GET /api/admin/users/:id` | One account with profile, orders (items + products) and reviews |
+| `PUT /api/admin/users/:id` | Edit another account's profile (name, phone, saved address) |
+| `PUT /api/admin/users/:id/role` | Promote to `admin` or demote to `customer`; self-demotion refused |
 
 `POST`/`PUT /api/admin/products` accept multipart uploads: `image` (one hero
 photo, ≤ 4 MB, becomes `products.image_url`) and `images` (up to six gallery
@@ -212,6 +220,7 @@ displayed photo when a shopper clicks a colour.
 | `src/pages/admin/dashboard.tsx` | Admin overview (`/admin/dashboard`): stats, recent orders, low stock, quick actions |
 | `src/pages/admin/products.tsx` | Admin products (`/admin/products`): product CRUD. The form shows only the card/homepage essentials (name, category, short description, price, stock, photo, visibility); size, colour, material, care, full description, slug, brand, SKU, gallery photos, colour swatches and homepage carousels are folded into a collapsed "More details for the product page" section and are all optional |
 | `src/pages/admin/orders.tsx` | Admin orders (`/admin/orders`): order + payment status updates |
+| `src/pages/admin/users.tsx` | Admin users (`/admin/users`): searchable account list, per-user profile editor, order/review history and role promote/demote |
 | `src/pages/admin/landing.tsx` | Admin landing editor (`/admin/landing`): hero, banner, headings, video CTA + image uploads |
 | `src/pages/admin/delivery.tsx` | Admin delivery settings (`/admin/delivery`): fee and free-delivery threshold per currency |
 | `src/components/admin/AdminLayout.tsx` | Admin shell: separate admin header (dark) + side navigation; guards `/admin/*` |

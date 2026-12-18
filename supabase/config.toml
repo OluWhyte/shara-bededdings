@@ -5,13 +5,11 @@
 # every auth email to contain the 8-digit {{ .Token }} code (no links).
 # otp_length = 8 must match AUTH_OTP_LENGTH in frontend/src/lib/auth.tsx.
 #
-# The Free Plan can use custom SMTP, but Supabase's built-in sender cannot edit
-# email templates (pushing template changes fails with `entitlement_required`)
-# and only delivers to project team members. Before real customers sign up:
-#   1. Authentication -> SMTP: configure a custom SMTP provider.
-#   2. Authentication -> Emails: paste supabase/templates/confirmation.html and
-#      supabase/templates/recovery.html into the Confirm signup and Reset
-#      password templates (they use {{ .Token }}, never {{ .ConfirmationURL }}).
+# Live delivery uses Resend SMTP (smtp.resend.com:465, user `resend`, From
+# info@affordablecomfort.ng, verified domain affordablecomfort.ng). The SMTP
+# password is stored only in the Supabase dashboard - never commit it here;
+# `supabase config push` leaves undeclared properties (including smtp.pass)
+# untouched, so this file stays declarative without holding the secret.
 # See SUPABASE_SETUP.md for details and dashboard links.
 project_id = "shara-bededdings"
 
@@ -19,15 +17,13 @@ project_id = "shara-bededdings"
 enable_confirmations = true
 otp_length = 8
 
-# Uncomment these after custom SMTP is configured if you prefer pushing the
-# templates with the CLI, then run:
-#   supabase config push --remote=dlnnvvnotebhcnhsnqxh --yes
-# With the default sender these blocks are rejected with `entitlement_required`.
-# Pasting the same HTML in the dashboard always works once custom SMTP is on.
-# [auth.email.template.confirmation]
-# subject = "Verify your AffordableComfort email"
-# content_path = "./supabase/templates/confirmation.html"
-#
-# [auth.email.template.recovery]
-# subject = "Reset your AffordableComfort password"
-# content_path = "./supabase/templates/recovery.html"
+# OTP bodies: both render {{ .Token }} only - never {{ .ConfirmationURL }}.
+# Applied to the live project with `supabase config push` (works once custom
+# SMTP is configured; the built-in sender rejects template pushes).
+[auth.email.template.confirmation]
+subject = "Verify your AffordableComfort email"
+content_path = "./supabase/templates/confirmation.html"
+
+[auth.email.template.recovery]
+subject = "Reset your AffordableComfort password"
+content_path = "./supabase/templates/recovery.html"

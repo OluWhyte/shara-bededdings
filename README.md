@@ -568,14 +568,14 @@ handled:
 3. `/forgot-password` → `/reset-password` uses
    `verifyOtp({ email, token, type: 'recovery' })` and `updateUser({ password })`.
 
-**Email setup (required).** On the Free Plan the built-in Supabase sender cannot
-edit email templates (`supabase config push` returns `entitlement_required`),
-only delivers to project team members, and is limited to 2 messages/hour. Configure
-custom SMTP under **Authentication → SMTP** (works on Free), then paste
-`supabase/templates/confirmation.html` and `supabase/templates/recovery.html`
-into **Authentication → Emails → Confirm signup / Reset password**. Both use
-`{{ .Token }}` only; without them customers receive the default link, which this
-app does not accept. Test with a real inbox before launch.
+**Email setup (done).** The live project sends auth mail through Resend SMTP
+(`smtp.resend.com:465`, sender `AffordableComfort <info@affordablecomfort.ng>`,
+key stored only in Supabase Auth settings), and the OTP templates in
+`supabase/templates/` are installed with `supabase config push`. Both templates
+use `{{ .Token }}` only, so the email contains the 8-digit code the app asks for.
+If you change a template, edit the file and re-push (`supabase config diff` then
+`supabase config push --remote=dlnnvvnotebhcnhsnqxh --yes`) — pushing templates
+only works while custom SMTP is configured on the project.
 
 Three pre-created accounts exist for testing:
 
@@ -655,10 +655,9 @@ Supabase database schema complete
   limit; larger originals need a direct browser→Supabase Storage upload.
 - The Supabase Free project pauses after 7 days without activity; hit
   `/api/categories` from an uptime monitor or move to Pro.
-- Signup and password recovery are OTP-only. Until custom SMTP is configured and
-  `supabase/templates/confirmation.html` / `recovery.html` are installed in the
-  Supabase dashboard (or pushed), the default sender emails links to team members
-  only and customers cannot complete verification.
+- Signup and password recovery are OTP-only. Auth mail goes out via Resend SMTP
+  with the `supabase/templates/` OTP templates applied; keep the Resend API key
+  and `auth.email.smtp.pass` in sync if the key is rotated.
 
 ## Support
 

@@ -220,33 +220,31 @@ supabase config push --remote=dlnnvvnotebhcnhsnqxh --yes
 
 The live project should report `enable_confirmations = true` and
 `otp_length = 8` after the push; `supabase config diff` should then be clean
-(template bodies are not shown by the diff).
+(only the masked `auth.email.smtp.pass` note remains).
 
-**Custom SMTP and templates are required for live OTP delivery.** The Free Plan
-supports custom SMTP, but Supabase's built-in sender:
+**Live delivery status: configured on 2026-12-18.** The production project sends
+auth mail through **Resend SMTP** and the OTP templates are installed:
 
-- cannot edit email templates — pushing `[auth.email.template.*]` returns
-  `entitlement_required`;
-- only delivers to addresses of project team members;
-- is limited to 2 messages per hour and answers `over_email_send_rate_limit`.
+- SMTP: `smtp.resend.com:465`, user `resend`, sender
+  `AffordableComfort <info@affordablecomfort.ng>` (Resend domain
+  `affordablecomfort.ng` verified, DKIM/SPF/DMARC records in place). The API key
+  lives only in Supabase Auth settings — never in this repo.
+- `auth.site_url = https://affordablecomfort.ng`, redirect allow-list
+  `https://affordablecomfort.ng/**`, `https://www.affordablecomfort.ng/**`,
+  `http://localhost:3000/**`.
+- Templates pushed with `supabase config push` (works as soon as custom SMTP is
+  active; the built-in sender rejects template pushes with
+  `entitlement_required`), subjects `Verify your AffordableComfort email` /
+  `Reset your AffordableComfort password`, bodies from
+  `supabase/templates/confirmation.html` / `recovery.html`. Both render
+  `{{ .Token }}` only — never `{{ .ConfirmationURL }}` — so the email contains
+  the 8-digit code the pages expect.
 
-Setup steps on the live project:
-
-1. **Authentication → SMTP**: configure a provider (Resend, Brevo, SendGrid,
-   etc.) with a verified From address.
-2. **Authentication → Emails** (re-paste both bodies after the 2026-12-18
-   rebrand — the header line now reads AffordableComfort):
-   - *Confirm signup* — subject `Verify your AffordableComfort email`, body from
-     `supabase/templates/confirmation.html`.
-   - *Reset password* — subject `Reset your AffordableComfort password`, body from
-     `supabase/templates/recovery.html`.
-3. Both templates render `{{ .Token }}` only — never `{{ .ConfirmationURL }}` —
-   so the email contains the 8-digit code the pages expect.
-4. Test signup, resend and password reset end to end with a real inbox.
-
-Alternatively, after custom SMTP is active, uncomment the two
-`[auth.email.template.*]` blocks in `supabase/config.toml` and push again. The
-dashboard paste always works and avoids any doubt about template-body uploads.
+To re-apply or change templates, edit the files in `supabase/templates/`, then
+re-run the `config diff` / `config push` pair above. If the dashboard is used
+instead (Authentication → Emails → *Confirm signup* / *Reset password*), keep the
+bodies identical to the files. After any change, test signup, resend and password
+reset end to end with a real inbox.
 
 ## Reproducing / re-applying
 
@@ -330,9 +328,5 @@ holds just the four `DEV-` placeholder products from
   signed-in user.
 - **No payment provider is integrated.** Orders start with
   `payment_status = 'pending'`; the admin updates it from `/admin/dashboard`.
-- **No order/shipping notification emails yet** — auth email is OTP-only and also
-  needs custom SMTP.
-- **Live OTP email setup is still required:** configure custom SMTP and install
-  the two templates from `supabase/templates/`. Email confirmation / `otp_length`
-  are already enabled in `supabase/config.toml`; until templates are installed the
-  built-in sender sends links (not accepted by the app) to team members only.
+- **No order/shipping notification emails yet** — auth mail goes out through
+  Resend SMTP, but order/shipping notifications are not wired up.

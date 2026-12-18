@@ -90,6 +90,11 @@ export default function CartPage() {
         <LinkButton href="/login?next=/cart" variant="primary" size="cta" className="mt-5">
           Sign in
         </LinkButton>
+        <p className="mt-4 text-sm text-subtle">
+          <Link href="/products" className="font-medium text-ink underline underline-offset-2">
+            Continue shopping
+          </Link>
+        </p>
       </Card>
     );
   }
@@ -123,9 +128,9 @@ export default function CartPage() {
       {items.length === 0 ? (
         <EmptyState className="mt-6 px-4 py-12 sm:px-6 sm:py-16">
           <p className="text-muted">Your cart is empty.</p>
-          <Link href="/" className="mt-4 inline-block text-sm font-medium text-ink underline">
-            Browse the catalogue
-          </Link>
+          <LinkButton href="/products" variant="primary" size="cta" className="mt-4">
+            Continue shopping
+          </LinkButton>
         </EmptyState>
       ) : (
         <>

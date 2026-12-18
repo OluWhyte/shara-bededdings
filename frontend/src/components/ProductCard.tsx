@@ -15,6 +15,7 @@ import {
   type Product
 } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
+import { rememberPendingCartItem } from '@/lib/pendingCart';
 import { normalizeColorVariants } from '@/lib/productColors';
 
 function CartCheckIcon() {
@@ -89,6 +90,9 @@ export default function ProductCard({ product }: { product: Product }) {
   async function addToCart() {
     if (soldOut || adding || authLoading) return;
     if (!user) {
+      // Nothing is lost by signing in first: the tap is parked and added to the
+      // account's cart as soon as the session starts.
+      rememberPendingCartItem(product.id);
       goToSignIn();
       return;
     }

@@ -22,6 +22,7 @@ import {
   type Review
 } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
+import { rememberPendingCartItem } from '@/lib/pendingCart';
 import { normalizeColorVariants } from '@/lib/productColors';
 
 export default function ProductPage() {
@@ -338,6 +339,7 @@ export default function ProductPage() {
             variant="primary"
             size="hero"
             className="mt-6"
+            onClick={() => rememberPendingCartItem(product.id)}
           >
             {configured ? 'Sign in to buy' : 'Sign in (Supabase not configured)'}
           </LinkButton>

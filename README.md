@@ -233,13 +233,14 @@ displayed photo when a shopper clicks a colour.
 | `src/pages/reset-password.tsx` | Verify the reset code and set a new password (`/reset-password`) |
 | `src/components/auth/AuthLayout.tsx` | Shared frame for sign-in, sign-up, verification and password pages |
 | `src/components/auth/OtpInput.tsx` | 6-digit one-time-code input with paste/autofill support |
-| `src/lib/authRedirect.ts` | `safeNextPath()` (open-redirect guard) and `authUrl()` query builders |
+| `src/lib/authRedirect.ts` | `safeNextPath()` (open-redirect guard), `authUrl()` query builders and `welcomeDestination()` for the post-sign-up landing |
+| `src/lib/pendingCart.ts` | Parks the product a signed-out shopper tapped (`sessionStorage`) so it is added to their cart as soon as a session starts |
 | `src/lib/useResendCooldown.ts` | Countdown hook for the 60-second OTP resend cooldown |
-| `src/pages/account.tsx` | My account: update profile form, cart and order links, sign out |
+| `src/pages/account.tsx` | My account: welcome panel for new accounts, update profile form, cart and order links, sign out |
 | `src/styles/globals.css` | Tailwind v4 design tokens: neutral/feedback palettes, brand palette, shapes |
 | `src/lib/api.ts` | Typed `fetch` wrapper (`apiFetch`, `ApiError`, `formatPrice`, cart update event) |
 | `src/lib/supabase.ts` | Browser Supabase client (publishable key + auth only) |
-| `src/lib/auth.tsx` | `useAuth()`: session, role, `signIn`/`signUp`/`verifySignupOtp`/`resendSignupOtp`/`requestPasswordReset`/`verifyRecoveryOtp`/`updatePassword`/`signOut`, `authedFetch` |
+| `src/lib/auth.tsx` | `useAuth()`: session, role, `signIn`/`signUp`/`verifySignupOtp`/`resendSignupOtp`/`requestPasswordReset`/`verifyRecoveryOtp`/`updatePassword`/`signOut`, `authedFetch`; adds a parked pre-sign-in cart item once a session exists |
 | `src/lib/landing.tsx` | Landing content defaults/types, `mergeLandingContent()`, shared storefront provider |
 
 ### Brand colours
@@ -573,9 +574,18 @@ handled:
 2. `/verify-email?email=…&next=…` submits it with
    `verifyOtp({ email, token, type: 'email' })`, starts the session and redirects
    to `next` — `/cart`, `/checkout` or `/account` depending on where the customer
-   started; the default is `/account`.
+   started. A flow with no destination of its own ends on `/account?welcome=1`,
+   which shows a welcome panel with a "Start shopping" button instead of an empty
+   dashboard; flows started from a product page go back to that product.
 3. `/forgot-password` → `/reset-password` uses
    `verifyOtp({ email, token, type: 'recovery' })` and `updateUser({ password })`.
+
+Because the cart is per-account there is no guest cart: tapping "Add to cart"
+while signed out parks the product in `sessionStorage`
+(`frontend/src/lib/pendingCart.ts`) and sends the shopper to sign in. Once the
+session starts — after sign-up, that is right after the OTP is confirmed — the
+parked product is added to the real cart automatically (items already in the
+cart are skipped), so the tap is not lost by the time they come back.
 
 **Email setup (done).** The live project sends auth mail through Resend SMTP
 (`smtp.resend.com:465`, sender `AffordableComfort <info@affordablecomfort.ng>`,

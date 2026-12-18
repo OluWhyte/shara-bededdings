@@ -39,7 +39,10 @@ decides every row. The single write path into `orders`/`order_items` is the
   `/reset-password`, `/admin`, `/admin/login`, `/size-guide`, `/care`.
 - Customer/admin auth is email + password with **6-digit OTP** verification and
   password recovery (no email links). `?next=` carries `/cart`, `/checkout` or
-  `/account` through login → signup → verify; default is `/account`.
+  `/account` through login → signup → verify; with no destination the flow ends on
+  `/account?welcome=1` (welcome panel + "Start shopping"), and a product tapped
+  while signed out is parked in `sessionStorage` and added to the new account's
+  cart as soon as the session starts.
 - Signup asks for first name and surname separately (stored in
   `profiles.first_name` / `last_name`; `full_name` is generated) and uses one
   password field with a reveal/hide eye.

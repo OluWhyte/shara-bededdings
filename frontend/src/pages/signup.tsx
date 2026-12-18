@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
 import AuthLayout from '@/components/auth/AuthLayout';
@@ -8,7 +8,7 @@ import Card from '@/components/ui/Card';
 import { fieldLabelClass, Input, PasswordInput } from '@/components/ui/Field';
 import Skeleton from '@/components/ui/Skeleton';
 import { AuthFlowError, useAuth } from '@/lib/auth';
-import { authUrl, safeNextPath } from '@/lib/authRedirect';
+import { authUrl, safeNextPath, welcomeDestination } from '@/lib/authRedirect';
 
 export default function SignupPage() {
   const router = useRouter();
@@ -22,9 +22,14 @@ export default function SignupPage() {
   const [error, setError] = useState<string | null>(null);
   const [existingAccount, setExistingAccount] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  // True while this form is creating the account. On the instant-session path
+  // the session arrives before the redirect below runs, and the "already
+  // signed in" effect would otherwise send the new customer to `next` without
+  // the welcome flag.
+  const submittingRef = useRef(false);
 
   useEffect(() => {
-    if (!loading && user) {
+    if (!loading && user && !submittingRef.current) {
       void router.replace(isAdmin ? '/admin/dashboard' : next);
     }
   }, [loading, user, isAdmin, next, router]);
@@ -55,21 +60,28 @@ export default function SignupPage() {
     }
 
     setSubmitting(true);
+    submittingRef.current = true;
     try {
       const result = await signUp(cleanEmail, password, cleanFirstName, cleanLastName);
       if (result.existingAccount) {
+        submittingRef.current = false;
         setExistingAccount(true);
         setPassword('');
         return;
       }
       if (result.needsConfirmation) {
         await router.push(
-          authUrl('/verify-email', { email: cleanEmail, next, sent: '1' })
+          authUrl('/verify-email', {
+            email: cleanEmail,
+            next: welcomeDestination(next),
+            sent: '1'
+          })
         );
         return;
       }
-      await router.replace(next);
+      await router.replace(welcomeDestination(next));
     } catch (caught) {
+      submittingRef.current = false;
       if (caught instanceof AuthFlowError && caught.code === 'user_exists') {
         setExistingAccount(true);
       } else {

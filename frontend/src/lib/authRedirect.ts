@@ -24,6 +24,16 @@ export function safeNextPath(
   return value;
 }
 
+/**
+ * Where a newly created account should land. Flows started from a product or
+ * the cart keep their own destination; with none, the flow ends on the account
+ * overview, and this flags that page so it can show the welcome panel instead
+ * of looking like an empty dashboard.
+ */
+export function welcomeDestination(next: string): string {
+  return next === '/account' ? authUrl('/account', { welcome: '1' }) : next;
+}
+
 /** Builds a local URL with only the provided non-empty query parameters. */
 export function authUrl(
   pathname: string,

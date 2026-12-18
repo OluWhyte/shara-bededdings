@@ -8,7 +8,8 @@ import {
   type ReactNode
 } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
-import { ApiError, apiFetch } from './api';
+import { ApiError, apiFetch, notifyCartUpdated } from './api';
+import { clearPendingCartItems, readPendingCartItems } from './pendingCart';
 import { getSupabase, isSupabaseConfigured } from './supabase';
 
 /** Must match `auth.email.otp_length` in supabase/config.toml. */
@@ -240,6 +241,48 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return apiFetch<T>(path, init, nextToken);
     }
   }, []);
+
+  // A shopper who tapped "Add to cart" while signed out left the item in
+  // sessionStorage (see lib/pendingCart.ts). Add it to their server cart as
+  // soon as a session exists — after sign-up that is the first moment a cart
+  // can hold anything, since there is no guest cart.
+  const signedInUserId = session?.user?.id ?? null;
+  useEffect(() => {
+    if (!signedInUserId) return;
+    const pending = readPendingCartItems();
+    if (pending.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const cart = await authedFetch<{ product_id: string }[]>('/api/cart');
+        const alreadyInCart = new Set(cart.map((item) => item.product_id));
+        let added = false;
+        for (const item of pending) {
+          if (alreadyInCart.has(item.product_id)) continue;
+          try {
+            await authedFetch('/api/cart', {
+              method: 'POST',
+              body: JSON.stringify({ product_id: item.product_id, quantity: item.quantity })
+            });
+            added = true;
+          } catch {
+            // Sold out or removed since the tap: skip it instead of breaking
+            // sign-in; the cart page shows whatever did make it in.
+          }
+        }
+        if (cancelled) return;
+        clearPendingCartItems();
+        if (added) notifyCartUpdated();
+      } catch {
+        // The cart could not be read; leave the items parked for next time.
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [signedInUserId, authedFetch]);
 
   const value = useMemo<AuthValue>(() => {
     const role =

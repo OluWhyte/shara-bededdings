@@ -89,6 +89,9 @@ export default function AccountPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // Set by the sign-up flow (`?welcome=1`); dismissed as soon as the customer
+  // acts on it, so it never becomes permanent furniture on the page.
+  const [welcomeDismissed, setWelcomeDismissed] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -181,6 +184,8 @@ export default function AccountPage() {
   }
 
   const savedAddress = me?.profile?.address ?? null;
+  const showWelcome =
+    router.query.welcome === '1' && !welcomeDismissed && section === 'overview';
 
   if (authLoading) return <Skeleton className="mx-auto h-64 max-w-5xl" />;
 
@@ -267,6 +272,32 @@ export default function AccountPage() {
 
         {/* ── Main content ── */}
         <div className="min-w-0 flex-1">
+          {showWelcome && (
+            <Card tone="success" className="mb-5 p-5">
+              <h2 className="text-base font-semibold text-ink">
+                Welcome{me?.profile?.first_name ? `, ${me.profile.first_name}` : ''} — your account is ready.
+              </h2>
+              <p className="mt-1 text-sm text-muted">
+                Your cart and orders are saved to this account and wait for you here. Add a
+                delivery address to speed up checkout, or head straight to the catalogue.
+              </p>
+              <div className="mt-4 flex flex-wrap gap-3">
+                <LinkButton href="/products" variant="primary" size="cta">
+                  Start shopping
+                </LinkButton>
+                <Button
+                  variant="outline"
+                  size="cta"
+                  onClick={() => {
+                    setWelcomeDismissed(true);
+                    setSection('address');
+                  }}
+                >
+                  Add delivery address
+                </Button>
+              </div>
+            </Card>
+          )}
           {error && <Alert tone="error" role="alert" className="mb-4">{error}</Alert>}
           {notice && <Alert tone="success" role="status" className="mb-4">{notice}</Alert>}
 

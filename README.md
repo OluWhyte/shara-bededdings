@@ -351,6 +351,23 @@ CORS needs no configuration on either side: the API answers with
 `Access-Control-Allow-Origin: *` and authentication uses a bearer token rather
 than cookies, so no credentials are sent.
 
+### Deploying from the CLI (until Git is connected)
+
+The two Vercel projects are **not linked to GitHub yet**: `vercel git connect`
+fails with `You need admin or write access to the repository "shara-bededdings"`
+because the Vercel login (`whytecleaners-9315`) is not the repository owner.
+Until the owner runs `vercel git connect` from an account with admin access (or
+adds that GitHub user as a collaborator), **pushing to GitHub does not trigger a
+deployment** — that is why commits can sit on `main` while production stays on
+an older build. Deploy from the repo instead:
+
+```bash
+cd "/Users/mac/Documents/Shara Beddings" && vercel --prod --yes   # API project (repo root)
+cd frontend && vercel --prod --yes                                # storefront project
+```
+
+Both commands need to be run after any change that must reach production.
+
 ### Custom domain — affordablecomfort.ng
 
 Both projects are already attached to the domain in Vercel:

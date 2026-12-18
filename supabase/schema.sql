@@ -1,4 +1,4 @@
--- Shara Beddings Supabase Schema
+-- AffordableComfort Supabase Schema
 -- Run this in the Supabase SQL Editor
 
 -- Profiles table extending auth.users
@@ -174,10 +174,10 @@ create table if not exists public.landing_page_content (
   hero_video_url text not null default 'https://res.cloudinary.com/dv0t9hk7/video/upload/q_auto,vc_auto,w_1280/v1797359010/3.mp4',
   hero_video_poster_url text not null default 'https://res.cloudinary.com/dv0t9hk7/video/upload/so_0,w_1280,q_auto,f_jpg/v1797359010/3.jpg',
   hero_image_url text not null default 'https://images.unsplash.com/photo-1631049307264-da0ec9d70304?w=1600&h=900&fit=crop',
-  hero_image_alt text not null default 'Shara Beddings hero',
+  hero_image_alt text not null default 'AffordableComfort hero',
   featured_heading text not null default 'Best of Sale',
   banner_image_url text not null default 'https://images.unsplash.com/photo-1631049307264-da0ec9d70304?w=1600&h=500&fit=crop',
-  banner_image_alt text not null default 'Shara Beddings lifestyle',
+  banner_image_alt text not null default 'AffordableComfort lifestyle',
   banner_eyebrow text not null default 'Bedding & interiors',
   banner_title text not null default 'Everything you need for a better night''s sleep.',
   banner_description text not null default 'Egyptian cotton sheet sets, duvets, pillows and towels — made to be washed and used for years.',
@@ -253,6 +253,21 @@ end $$;
 alter table public.products alter column description drop not null;
 alter table public.products alter column size drop not null;
 alter table public.products alter column color drop not null;
+
+-- Storefront rebrand: the public name moved from "Shara Beddings & Interiors" to
+-- AffordableComfort (affordablecomfort.ng). Existing rows still carry the old
+-- brand on products and in the editable landing alt text, so rewrite them once.
+-- The API, admin defaults and storefront copy already use the new name, and the
+-- logo asset is intentionally untouched until the new artwork arrives.
+alter table public.landing_page_content alter column hero_image_alt set default 'AffordableComfort hero';
+alter table public.landing_page_content alter column banner_image_alt set default 'AffordableComfort lifestyle';
+update public.products set brand = 'AffordableComfort' where brand = 'Shara';
+update public.landing_page_content
+  set hero_image_alt = 'AffordableComfort hero'
+  where hero_image_alt = 'Shara Beddings hero';
+update public.landing_page_content
+  set banner_image_alt = 'AffordableComfort lifestyle'
+  where banner_image_alt = 'Shara Beddings lifestyle';
 
 -- Rename the legacy fee and address columns on existing databases so every
 -- layer uses delivery naming. Fresh installs already have the new names above.

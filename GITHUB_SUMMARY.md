@@ -1,4 +1,4 @@
-# Shara Beddings and Interiors - Repository Summary
+# AffordableComfort - Repository Summary
 
 ## Repository
 

@@ -57,7 +57,7 @@ function isOurApiRunning(port) {
       });
       res.on('end', () => {
         try {
-          resolve(JSON.parse(body).service === 'Shara Beddings API');
+          resolve(JSON.parse(body).service === 'AffordableComfort API');
         } catch {
           resolve(false);
         }
@@ -77,7 +77,7 @@ async function main() {
   const apiUrl = `http://localhost:${apiPort}`;
   const apiAlreadyRunning = await isOurApiRunning(apiPort);
 
-  console.log('Shara Beddings dev');
+  console.log('AffordableComfort dev');
   console.log(`  API        ${apiUrl}${apiAlreadyRunning ? ' (already running, reusing it)' : ''}`);
   console.log(
     `  Storefront ${webPort ? `http://localhost:${webPort}` : 'http://localhost:3000 (or the next free port)'}`

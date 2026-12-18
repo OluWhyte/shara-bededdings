@@ -3,11 +3,12 @@ import type { ImgHTMLAttributes } from 'react';
 type Props = Omit<ImgHTMLAttributes<HTMLImageElement>, 'src'>;
 
 /**
- * Shared Shara Beddings logo. The asset lives in `public/images/shara-logo.png`
- * so every placement uses the same file and accessible name.
+ * Shared storefront logo. The asset still lives in `public/images/shara-logo.png`
+ * until the AffordableComfort logo replaces it; every placement uses the same
+ * file and accessible name.
  */
 export default function BrandLogo({
-  alt = 'Shara Beddings & Interiors',
+  alt = 'AffordableComfort',
   ...props
 }: Props) {
   return (

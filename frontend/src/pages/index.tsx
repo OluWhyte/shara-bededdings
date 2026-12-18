@@ -201,7 +201,7 @@ export default function HomePage() {
   return (
     <>
       <Head>
-        <title>Shara Beddings &amp; Interiors</title>
+        <title>AffordableComfort</title>
       </Head>
 
       {/* ── Search and category entry points ── */}
@@ -697,7 +697,7 @@ export default function HomePage() {
 
       {/* ── Main product grid ── */}
       {!loading && mainProducts.length > 0 && (
-        <section aria-label="More products from Shara" className="mb-10">
+        <section aria-label="More products from AffordableComfort" className="mb-10">
           <h2 className="mb-4 text-lg font-semibold tracking-tight text-ink">More</h2>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-6 lg:grid-cols-3">
             {mainProducts.map((product) => (
@@ -718,7 +718,7 @@ export default function HomePage() {
         </section>
       )}
       {loading && (
-        <section aria-label="More products from Shara" className="mb-10">
+        <section aria-label="More products from AffordableComfort" className="mb-10">
           <div className="mb-4 h-6 w-36 rounded-chip bg-canvas" />
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-6 lg:grid-cols-3">
             {[0, 1, 2, 3, 4, 5, 6, 7, 8].map((k) => (
@@ -728,10 +728,10 @@ export default function HomePage() {
         </section>
       )}
 
-      {/* ── Why Shara Beddings ── */}
+      {/* ── Why AffordableComfort ── */}
       <section className="mb-10 -mx-4 sm:-mx-6 lg:-mx-10 bg-[#5a1a2a]/8 px-6 py-12 text-center sm:px-10 sm:py-16">
         <h2 className="mt-3 text-2xl font-semibold tracking-tight text-ink sm:text-3xl lg:text-4xl">
-          Why Shara Beddings &amp; Interiors?
+          Why AffordableComfort?
         </h2>
         <div className="mt-10 grid grid-cols-1 gap-8 sm:grid-cols-3">
           <div className="flex flex-col items-center gap-2">
@@ -767,7 +767,7 @@ export default function HomePage() {
           <div className="flex gap-4 overflow-x-auto snap-x snap-mandatory scroll-smooth [scrollbar-width:none] [&::-webkit-scrollbar]:hidden pb-2">
             {[
               { title: "Exceeded my expectations!", body: "The sheets arrived exactly as shown. Soft, well-packaged and true to the photos. I'll definitely be ordering again.", name: "Adaeze O., Abuja" },
-              { title: "Best bedding I've owned", body: "I was sceptical ordering online but Shara delivered. The duvet cover is thick, beautiful and my bedroom looks transformed.", name: "Chukwuemeka I., Lagos" },
+              { title: "Best bedding I've owned", body: "I was sceptical ordering online but AffordableComfort delivered. The duvet cover is thick, beautiful and my bedroom looks transformed.", name: "Chukwuemeka I., Lagos" },
               { title: "Fast and reliable", body: "Ordered on a Monday, delivered to Ibadan by Wednesday. The quality is outstanding and the price is very fair.", name: "Funmilola A., Ibadan" },
               { title: "Exactly as described", body: "No surprises — what you see is literally what you get. The towel set is super absorbent and still looks great after washing.", name: "Hauwa M., Kano" },
               { title: "Great customer experience", body: "I had a question before ordering and the team responded quickly on WhatsApp. The pillowcases are gorgeous — very premium feel.", name: "Taiwo B., Port Harcourt" },

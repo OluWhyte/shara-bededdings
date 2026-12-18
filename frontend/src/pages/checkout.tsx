@@ -230,7 +230,7 @@ export default function CheckoutPage() {
     return (
       <Card className="mx-auto max-w-md px-4 py-12 text-center sm:px-6 sm:py-16">
         <Head>
-          <title>Checkout | Shara Beddings</title>
+          <title>Checkout | AffordableComfort</title>
         </Head>
         <h1 className="text-lg font-semibold">Sign in to check out</h1>
         <p className="mt-2 text-sm text-subtle">
@@ -254,7 +254,7 @@ export default function CheckoutPage() {
   return (
     <div className="mx-auto max-w-4xl">
       <Head>
-        <title>Checkout | Shara Beddings</title>
+        <title>Checkout | AffordableComfort</title>
       </Head>
       <PageHeader title="Checkout" />
 

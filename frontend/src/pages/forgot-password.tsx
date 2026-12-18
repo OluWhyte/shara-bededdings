@@ -50,7 +50,7 @@ export default function ForgotPasswordPage() {
     <AuthLayout
       title="Forgot password"
       description="Enter your email and we'll send a one-time code to reset your password."
-      headTitle="Forgot password | Shara Beddings"
+      headTitle="Forgot password | AffordableComfort"
       configured={configured}
       footer={
         <>

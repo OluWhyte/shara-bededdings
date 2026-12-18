@@ -1,4 +1,4 @@
-# Supabase Setup — Shara Beddings and Interiors
+# Supabase Setup — AffordableComfort
 
 Status: **provisioned and verified on 2026-12-08**.
 
@@ -110,6 +110,14 @@ There is deliberately **no `service_role` key anywhere**. See
     checked-by-default option to save checkout edits back to the address book.
     Existing owner-only `profiles` RLS policies cover the new column; re-run
     `schema.sql` to apply.
+12. Rebrand to AffordableComfort (applied to the live project on 2026-12-18): the
+    public name moved from "Shara Beddings & Interiors" to AffordableComfort on
+    `affordablecomfort.ng`. All 26 `products.brand` values (`Shara` →
+    `AffordableComfort`) and the editable `landing_page_content` alt text were
+    rewritten, and the two `*_image_alt` column defaults were updated.
+    `schema.sql` carries the same idempotent statements, so a rebuild ends up
+    with the new brand too. Logo assets were intentionally left untouched until
+    the new artwork arrives.
 
 ## Security model
 
@@ -185,7 +193,11 @@ backfill for accounts that predate it.
 
 Site URL / redirect URLs are intentionally not managed by `config.toml` because
 the app does not handle email-link callbacks; `config push` leaves the live
-project's URL configuration untouched.
+project's URL configuration untouched. Set **Authentication → URL Configuration
+→ Site URL** to `https://affordablecomfort.ng` in the dashboard so auth emails
+carry the branded domain; nothing in the code depends on it because `verifyOtp`
+uses whatever origin the page is served from (so the old `*.vercel.app` hosts
+keep working during the DNS move).
 
 Signup and password recovery are **OTP-only**:
 
@@ -222,10 +234,11 @@ Setup steps on the live project:
 
 1. **Authentication → SMTP**: configure a provider (Resend, Brevo, SendGrid,
    etc.) with a verified From address.
-2. **Authentication → Emails**:
-   - *Confirm signup* — subject `Verify your Shara Beddings email`, body from
+2. **Authentication → Emails** (re-paste both bodies after the 2026-12-18
+   rebrand — the header line now reads AffordableComfort):
+   - *Confirm signup* — subject `Verify your AffordableComfort email`, body from
      `supabase/templates/confirmation.html`.
-   - *Reset password* — subject `Reset your Shara Beddings password`, body from
+   - *Reset password* — subject `Reset your AffordableComfort password`, body from
      `supabase/templates/recovery.html`.
 3. Both templates render `{{ .Token }}` only — never `{{ .ConfirmationURL }}` —
    so the email contains the 8-digit code the pages expect.

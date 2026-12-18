@@ -5,10 +5,10 @@ export default function ProductsPage() {
   return (
     <>
       <Head>
-        <title>All Products | Shara Beddings</title>
+        <title>All Products | AffordableComfort</title>
         <meta
           name="description"
-          content="Browse all bedding, towels and home essentials at Shara Beddings & Interiors."
+          content="Browse all bedding, towels and home essentials at AffordableComfort."
         />
       </Head>
       <CatalogExplorer basePath="/products" />

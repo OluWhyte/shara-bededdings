@@ -45,7 +45,7 @@ export default function SizeGuidePage() {
   return (
     <div className="mx-auto max-w-3xl">
       <Head>
-        <title>Size guide | Shara Beddings</title>
+        <title>Size guide | AffordableComfort</title>
       </Head>
       <PageHeader
         title="Size guide"

@@ -1,4 +1,4 @@
--- Shara Beddings and Interiors - seed reference data
+-- AffordableComfort - seed reference data
 -- Run after supabase/schema.sql. Safe to re-run (idempotent).
 
 -- ---------- Categories ----------

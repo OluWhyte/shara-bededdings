@@ -27,7 +27,7 @@ export default function Footer() {
       <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-10">
         <div className="grid grid-cols-1 gap-8 sm:grid-cols-2 lg:grid-cols-[1.35fr_0.75fr_0.85fr_1.25fr]">
           <div>
-            <Link href="/" aria-label="Shara Beddings & Interiors — home" className="inline-block">
+            <Link href="/" aria-label="AffordableComfort — home" className="inline-block">
               <BrandLogo className="h-12 w-auto" alt="" loading="lazy" />
             </Link>
           </div>
@@ -99,7 +99,7 @@ export default function Footer() {
         </div>
 
         <div className="mt-9 flex flex-col gap-2 pt-5 text-xs text-faint sm:flex-row sm:items-center sm:justify-between">
-          <p>© {new Date().getFullYear()} Shara Beddings &amp; Interiors. All rights reserved.</p>
+          <p>© {new Date().getFullYear()} AffordableComfort. All rights reserved.</p>
         </div>
       </div>
     </footer>

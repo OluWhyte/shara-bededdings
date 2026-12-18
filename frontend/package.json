@@ -1,7 +1,7 @@
 {
   "name": "frontend",
   "version": "1.0.0",
-  "description": "Shara Beddings storefront",
+  "description": "AffordableComfort storefront",
   "private": true,
   "scripts": {
     "dev": "next dev",

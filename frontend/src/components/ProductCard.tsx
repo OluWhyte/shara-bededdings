@@ -197,7 +197,7 @@ export default function ProductCard({ product }: { product: Product }) {
       <div className="flex flex-1 flex-col gap-1 p-4">
         {/* Brand is intentionally not shown on product cards.
         <p className="text-xs uppercase tracking-wide text-faint">
-          {product.brand || product.categories?.name || 'Shara'}
+          {product.brand || product.categories?.name || 'AffordableComfort'}
         </p>
         */}
         <Link href={`/product/${product.slug}`} className="focus:outline-none">

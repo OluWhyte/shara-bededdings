@@ -159,7 +159,7 @@ export default function Nav() {
         <Link
           href="/"
           className="mr-auto flex shrink-0 items-center"
-          aria-label="Shara Beddings & Interiors — home"
+          aria-label="AffordableComfort — home"
           onClick={() => setMenuOpen(false)}
         >
           <BrandLogo className="h-11 w-auto sm:h-12" alt="" />

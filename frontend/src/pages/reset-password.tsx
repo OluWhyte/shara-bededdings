@@ -146,7 +146,7 @@ export default function ResetPasswordPage() {
     <AuthLayout
       title="Reset password"
       description="Enter the code from your email and choose a new password."
-      headTitle="Reset password | Shara Beddings"
+      headTitle="Reset password | AffordableComfort"
       configured={configured}
       footer={
         <>

@@ -110,7 +110,7 @@ export default function CartPage() {
   return (
     <div className="mx-auto max-w-3xl">
       <Head>
-        <title>Your cart | Shara Beddings</title>
+        <title>Your cart | AffordableComfort</title>
       </Head>
       <PageHeader title="Your cart" />
 

@@ -187,7 +187,7 @@ export default function AccountPage() {
   if (!user) {
     return (
       <Card className="mx-auto max-w-md px-4 py-12 text-center sm:px-6 sm:py-16">
-        <Head><title>My account | Shara Beddings</title></Head>
+        <Head><title>My account | AffordableComfort</title></Head>
         <h1 className="text-lg font-semibold">Sign in to view your account</h1>
         <p className="mt-2 text-sm text-subtle">Your profile, cart and orders are tied to your account.</p>
         <LinkButton href="/login?next=/account" variant="primary" size="cta" className="mt-5">
@@ -199,7 +199,7 @@ export default function AccountPage() {
 
   return (
     <div className="mx-auto max-w-5xl">
-      <Head><title>My account | Shara Beddings</title></Head>
+      <Head><title>My account | AffordableComfort</title></Head>
 
       <div className="flex flex-col gap-6 sm:flex-row sm:items-start">
 

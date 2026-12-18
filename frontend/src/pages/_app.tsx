@@ -12,6 +12,7 @@ import {
   LandingContentProvider,
   useLandingContent
 } from '@/lib/landing';
+import { SITE_NAME, SITE_URL } from '@/lib/site';
 
 export default function App({ Component, pageProps }: AppProps) {
   return (
@@ -37,16 +38,23 @@ function AppFrame({ Component, pageProps }: Pick<AppProps, 'Component' | 'pagePr
     content.hero_video_poster_url || DEFAULT_LANDING_CONTENT.hero_video_poster_url;
   const showPrimaryCta = content.hero_primary_cta_label.trim() !== '';
   const showSecondaryCta = content.hero_secondary_cta_label.trim() !== '';
+  // Canonical URLs drop the query string and hash so filtered listings
+  // (?section=..., ?search=...) all canonicalise to the clean path.
+  const canonicalUrl = `${SITE_URL}${router.asPath.split(/[?#]/)[0]}`;
 
   return (
     <>
       <Head>
-        <title>Shara Beddings &amp; Interiors</title>
+        <title>{SITE_NAME}</title>
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <meta
           name="description"
-          content="Bedding, sheets, duvets, pillows and towels from Shara Beddings and Interiors."
+          content="Bedding, sheets, duvets, pillows and towels from AffordableComfort."
         />
+        <meta property="og:site_name" content={SITE_NAME} />
+        <meta property="og:type" content="website" />
+        <meta property="og:url" content={canonicalUrl} />
+        <link rel="canonical" href={canonicalUrl} />
       </Head>
       {isAdminRoute ? (
         <Component {...pageProps} />

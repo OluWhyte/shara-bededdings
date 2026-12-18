@@ -127,7 +127,7 @@ export default function VerifyEmailPage() {
     <AuthLayout
       title="Verify your email"
       description="Enter the one-time code we emailed you to finish setting up your account."
-      headTitle="Verify your email | Shara Beddings"
+      headTitle="Verify your email | AffordableComfort"
       configured={configured}
       footer={
         <>

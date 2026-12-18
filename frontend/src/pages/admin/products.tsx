@@ -57,7 +57,7 @@ const EMPTY_FORM: ProductForm = {
   name: '',
   slug: '',
   category_id: '',
-  brand: 'Shara',
+  brand: 'AffordableComfort',
   sku: '',
   description: '',
   short_description: '',
@@ -354,7 +354,7 @@ export default function AdminProductsPage() {
         // fall back to the derived slug and the house brand.
         ['slug', form.slug.trim() || slugifyProductName(form.name)],
         ['category_id', form.category_id],
-        ['brand', form.brand.trim() || 'Shara'],
+        ['brand', form.brand.trim() || 'AffordableComfort'],
         ['sku', form.sku.trim()],
         ['description', form.description.trim()],
         ['short_description', form.short_description.trim()],
@@ -732,7 +732,7 @@ export default function AdminProductsPage() {
                 </label>
                 <label className={fieldLabelClass}>
                   Brand
-                  <Input value={form.brand} onChange={(e) => updateForm('brand', e.target.value)} placeholder="Shara" />
+                  <Input value={form.brand} onChange={(e) => updateForm('brand', e.target.value)} placeholder="AffordableComfort" />
                 </label>
                 <label className={fieldLabelClass}>
                   SKU

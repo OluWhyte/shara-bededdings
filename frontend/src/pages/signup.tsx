@@ -88,7 +88,7 @@ export default function SignupPage() {
     <AuthLayout
       title="Create an account"
       description="We'll email you a one-time code to verify your address and finish signing up."
-      headTitle="Create an account | Shara Beddings"
+      headTitle="Create an account | AffordableComfort"
       configured={configured}
       footer={
         <>

@@ -176,7 +176,7 @@ export default function AdminLayout({ title, subtitle, actions, children }: Prop
   return (
     <>
       <Head>
-        <title>{`${title} · Admin · Shara Beddings`}</title>
+        <title>{`${title} · Admin · AffordableComfort`}</title>
       </Head>
       <div className="min-h-screen bg-canvas text-ink">
 
@@ -210,7 +210,7 @@ export default function AdminLayout({ title, subtitle, actions, children }: Prop
               <span className="rounded-control bg-white px-2 py-1.5">
                 <BrandLogo className="h-7 w-auto sm:h-8" alt="" />
               </span>
-              <span className="sr-only">Shara Beddings</span>
+              <span className="sr-only">AffordableComfort</span>
               <span className="rounded-chip bg-accent px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-shell">
                 Admin
               </span>

@@ -117,7 +117,7 @@ bucket with the admin's own JWT and are recorded in `product_images`.
 | `images` | files | no | up to 6 gallery photos appended to `product_images` |
 
 Only `name`, `slug`, `brand` and `price` are required — the admin form fills the
-slug from the name and defaults the brand to `Shara`, so in practice the admin
+slug from the name and defaults the brand to `AffordableComfort`, so in practice the admin
 types a name and a price. Empty optional strings are stored as `NULL`, and the
 storefront omits any product-page attribute (size, colour, material, thread
 count, pattern, care) the admin left blank.
@@ -128,7 +128,7 @@ curl -X POST http://localhost:3001/api/admin/products \
   -H "Authorization: Bearer $TOKEN" \
   -F 'name=Linen Sheet Set Double' \
   -F 'slug=linen-sheet-set-double' \
-  -F 'brand=Shara' \
+  -F 'brand=AffordableComfort' \
   -F 'price=85000' \
   -F 'image=@/path/to/sheet.jpg'
 ```
@@ -140,7 +140,7 @@ curl -X POST http://localhost:3001/api/admin/products \
   -H "Authorization: Bearer $TOKEN" \
   -F 'name=Egyptian Cotton Sheet Set' \
   -F 'slug=egyptian-cotton-sheet-set' \
-  -F 'brand=Shara' \
+  -F 'brand=AffordableComfort' \
   -F 'description=400 thread count sateen weave.' \
   -F 'size=Queen' \
   -F 'color=White' \

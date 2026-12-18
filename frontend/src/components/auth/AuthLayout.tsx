@@ -25,7 +25,7 @@ export default function AuthLayout({
   return (
     <div className="mx-auto max-w-md">
       <Head>
-        <title>{headTitle ?? `${title} | Shara Beddings`}</title>
+        <title>{headTitle ?? `${title} | AffordableComfort`}</title>
       </Head>
       <PageHeader title={title} description={description} />
 

@@ -75,7 +75,7 @@ export default function OrdersPage() {
   if (!user) {
     return (
       <Card className="mx-auto max-w-md px-4 py-12 text-center sm:px-6 sm:py-16">
-        <Head><title>Your orders | Shara Beddings</title></Head>
+        <Head><title>Your orders | AffordableComfort</title></Head>
         <h1 className="text-lg font-semibold">Sign in to see your orders</h1>
         <p className="mt-2 text-sm text-subtle">Your order history is tied to your account.</p>
         <LinkButton href="/login?next=/orders" variant="primary" size="cta" className="mt-5">
@@ -91,7 +91,7 @@ export default function OrdersPage() {
 
   return (
     <>
-      <Head><title>Your orders | Shara Beddings</title></Head>
+      <Head><title>Your orders | AffordableComfort</title></Head>
 
       <div className="mx-auto max-w-3xl">
         {/* Header */}

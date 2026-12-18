@@ -74,7 +74,7 @@ export default function LoginPage() {
     <AuthLayout
       title="Sign in"
       description="Access your cart, orders and saved details."
-      headTitle="Sign in | Shara Beddings"
+      headTitle="Sign in | AffordableComfort"
       configured={configured}
       footer={
         <>

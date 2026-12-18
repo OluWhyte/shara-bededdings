@@ -1,4 +1,4 @@
--- Shara Beddings - Row Level Security policies
+-- AffordableComfort - Row Level Security policies
 -- ---------------------------------------------------------------------------
 -- Security model
 --   anon            read-only public catalogue (storefront, no login)

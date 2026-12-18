@@ -50,7 +50,7 @@ export default function CarePage() {
   return (
     <div className="mx-auto max-w-4xl">
       <Head>
-        <title>Care guide | Shara Beddings</title>
+        <title>Care guide | AffordableComfort</title>
       </Head>
       <PageHeader
         title="Material care guide"

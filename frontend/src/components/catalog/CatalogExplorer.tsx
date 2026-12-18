@@ -126,7 +126,7 @@ export default function CatalogExplorer({ basePath, categorySlug = null }: Props
     ? category?.name ?? catalogSlugLabel(categorySlug || 'Category')
     : 'All Products';
   const description = isCategoryPage
-    ? category?.description || `Shop ${displayName} at Shara Beddings & Interiors.`
+    ? category?.description || `Shop ${displayName} at AffordableComfort.`
     : 'Browse every bedding and home essential, then narrow by material, size, colour, price and more.';
 
   // Category switches carry the shopper's search and attribute filters across

@@ -1,4 +1,6 @@
-# Shara Beddings and Interiors
+# AffordableComfort
+
+Storefront: https://affordablecomfort.ng · API: https://api.affordablecomfort.ng
 
 ## Project Overview
 
@@ -16,7 +18,7 @@ should be checked out or edited through that alias.
 ## Architecture Overview
 
 ```
-Shara Beddings and Interiors
+AffordableComfort (affordablecomfort.ng)
 ├── Custom Backend API (Node.js + Express)
 ├── Supabase Database (PostgreSQL)
 ├── Frontend (Next.js on Vercel)
@@ -233,8 +235,9 @@ displayed photo when a shopper clicks a colour.
 
 ### Brand colours
 
-The Shara Beddings logo palette is defined once in `frontend/src/styles/globals.css`
-and exposed as Tailwind tokens, so new UI should use these utilities instead of raw
+The brand palette (sampled from the current logo, kept until the AffordableComfort
+artwork replaces it) is defined once in `frontend/src/styles/globals.css` and
+exposed as Tailwind tokens, so new UI should use these utilities instead of raw
 hex values:
 
 | Token | Hex | Logo source | Example utilities |
@@ -242,7 +245,7 @@ hex values:
 | `brand` | `#8B1C5E` | Deep plum roof/canopy | `bg-brand`, `text-brand`, `border-brand` |
 | `brand-hover` | `#70154B` | Darker plum for hover/pressed states | `hover:bg-brand-hover` |
 | `brand-soft` | `#F6E8EF` | Blush background accent | `bg-brand-soft` |
-| `brand-brown` | `#5C2D1B` | Warm brown “Shara” wordmark | `text-brand-brown` |
+| `brand-brown` | `#5C2D1B` | Warm brown logo wordmark | `text-brand-brown` |
 
 The storefront brand panel, discount labels and sale badges use `brand`. Success,
 warning and danger colours remain semantic status colours (for example “Added to
@@ -306,7 +309,12 @@ build upload.
 SUPABASE_URL=https://dlnnvvnotebhcnhsnqxh.supabase.co
 SUPABASE_PUBLISHABLE_KEY=<publishable key>
 NODE_ENV=production
+NEXT_PUBLIC_APP_URL=https://affordablecomfort.ng
 ```
+
+`NEXT_PUBLIC_APP_URL` is only used by the API index page (the JSON route list at
+`/`), which links to the storefront; set it to the live domain so that link is
+not `http://localhost:3000` in production.
 
 Do **not** add a service-role key — nothing reads one, and adding it would
 reintroduce the ability to bypass RLS. If you paste it, it will simply be
@@ -323,11 +331,15 @@ milliseconds.
 |---|---|
 | Framework Preset | **Next.js** |
 | Root Directory | `frontend` |
-| Environment variables | `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, `NEXT_PUBLIC_CURRENCY` |
+| Environment variables | `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, `NEXT_PUBLIC_CURRENCY`, `NEXT_PUBLIC_SITE_URL` |
 
-`NEXT_PUBLIC_API_URL` must be Project 1's domain (`https://<api>.vercel.app`, no
-trailing slash). Without it the storefront falls back to
+`NEXT_PUBLIC_API_URL` must be Project 1's domain (`https://api.affordablecomfort.ng`
+in production, no trailing slash). Without it the storefront falls back to
 `http://localhost:3001` and every request fails in the browser.
+
+`NEXT_PUBLIC_SITE_URL` is optional: canonical and Open Graph URLs default to
+`https://affordablecomfort.ng` (see `frontend/src/lib/site.ts`), so you only set
+it to override that origin.
 
 Do **not** point `NEXT_PUBLIC_API_URL` at the storefront's own domain
 (`https://<storefront>.vercel.app`): that deployment only serves Next.js pages,
@@ -339,10 +351,60 @@ CORS needs no configuration on either side: the API answers with
 `Access-Control-Allow-Origin: *` and authentication uses a bearer token rather
 than cookies, so no credentials are sent.
 
+### Custom domain — affordablecomfort.ng
+
+Both projects are already attached to the domain in Vercel:
+
+| Domain | Vercel project | Purpose |
+|---|---|---|
+| `affordablecomfort.ng` | `shara-beddings` | Storefront (apex, canonical) |
+| `www.affordablecomfort.ng` | `shara-beddings` | `308` redirect to the apex |
+| `api.affordablecomfort.ng` | `shara-beddings-api` | Express API |
+
+The domain is registered at a third-party registrar (Go54 nameservers
+`nsc.go54.com` / `nsd.go54.com`). To move DNS to Vercel, replace those two
+nameservers at the registrar with the ones Vercel intends for the domain (the
+same pair `reloved.ng` already uses):
+
+```
+ns1.vercel-dns.com
+ns2.vercel-dns.com
+```
+
+Vercel then owns the zone and serves the apex `ALIAS`, `www` and `api` records
+itself — no hand-made records are needed. If DNS has to stay at the registrar
+instead, point the domain at Vercel with these records (values come from
+`vercel domains verify`):
+
+- `A @ 216.198.79.1` and `A @ 64.29.17.1` (or `ALIAS @ cname.vercel-dns.com`)
+- `CNAME www cname.vercel-dns.com`
+- `CNAME api f3d5a81c94d0d228.vercel-dns-017.com`
+
+Nameserver changes propagate in minutes to a few hours. Watch it with:
+
+```bash
+vercel domains verify affordablecomfort.ng      # "Valid Configuration" once live
+vercel domains verify api.affordablecomfort.ng
+```
+
+Once the domains resolve, finish the cut-over in this order:
+
+1. **Storefront project → `NEXT_PUBLIC_API_URL=https://api.affordablecomfort.ng`**
+   then redeploy — `NEXT_PUBLIC_*` values are baked in at build time.
+2. **API project → `NEXT_PUBLIC_APP_URL=https://affordablecomfort.ng`** so the API
+   index links to the new shop.
+3. **Supabase → Authentication → URL Configuration**: Site URL
+   `https://affordablecomfort.ng`, plus `https://affordablecomfort.ng/**` and
+   `https://www.affordablecomfort.ng/**` as redirect URLs. OTP flows use the
+   browser origin, so the `*.vercel.app` hosts keep working until you remove them.
+
+The old `shara-beddings.vercel.app` and `shara-beddings-api.vercel.app` aliases
+stay valid, so nothing breaks while DNS propagates.
+
 ### Verifying a deploy
 
 ```bash
-BASE=https://<your-api-project>.vercel.app
+BASE=https://api.affordablecomfort.ng
 curl -s $BASE/api/health          # {"status":"ok",...}
 curl -s $BASE/api/categories      # 7 rows - this proves it reached Supabase
 curl -s -o /dev/null -w '%{http_code}\n' $BASE/api/cart              # 401
@@ -535,7 +597,7 @@ All three need the root `.env` (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`) and
 4. Promote your own account to admin (`app_metadata.role = "admin"`) — see
    [SUPABASE_SETUP.md](./SUPABASE_SETUP.md#creating-an-admin)
 
-## Features Ready for Shara Beddings
+## Features Ready for AffordableComfort
 
 Product catalog with category filtering and search  
 Shopping cart with persistent storage and server-side totals  
@@ -589,4 +651,4 @@ This project is structured as an API-first solution:
 - Frontend consumes the API
 - All components are modular and replaceable
 
-Built for Shara Beddings and Interiors
+Built for AffordableComfort (affordablecomfort.ng)

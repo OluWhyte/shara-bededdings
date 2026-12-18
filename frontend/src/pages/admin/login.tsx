@@ -60,7 +60,7 @@ export default function AdminLoginPage() {
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-gradient-to-br from-shell via-ink to-shell px-4 py-10 text-sand-100">
       <Head>
-        <title>Admin sign-in · Shara Beddings</title>
+        <title>Admin sign-in · AffordableComfort</title>
       </Head>
 
       <div className="w-full max-w-sm">

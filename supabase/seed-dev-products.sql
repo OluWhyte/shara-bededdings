@@ -14,7 +14,7 @@ insert into public.products (
   stock_quantity, low_stock_threshold, is_active, is_featured, care_instructions
 )
 select
-  v.name, v.slug, c.id, 'Shara', v.sku, v.short_description, v.description,
+  v.name, v.slug, c.id, 'AffordableComfort', v.sku, v.short_description, v.description,
   v.material, v.thread_count, v.size, v.color, v.pattern,
   v.price, v.compare_at_price, v.stock_quantity, v.low_stock_threshold,
   true, v.is_featured, v.care_instructions

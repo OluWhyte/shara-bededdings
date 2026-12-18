@@ -39,7 +39,7 @@
   --color-accent-700: oklch(55.5% 0.163 48.998);
   --color-accent-800: oklch(47.3% 0.137 46.201);
 
-  /* Shara Beddings brand palette (sampled from the logo).
+  /* AffordableComfort brand palette (sampled from the logo).
    * Primary plum = roof/canopy; warm brown = wordmark; blush = background accent. */
   --color-brand: #8b1c5e;
   --color-brand-hover: #70154b;

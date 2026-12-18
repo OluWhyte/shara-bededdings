@@ -224,7 +224,7 @@ async function requireAdmin(req, res, next) {
 // "Cannot GET /". This lists the routes instead.
 app.get('/', (req, res) => {
   res.json({
-    service: 'Shara Beddings API',
+    service: 'AffordableComfort API',
     status: 'ok',
     storefront: process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000',
     endpoints: {
@@ -1302,11 +1302,11 @@ const DEFAULT_LANDING_CONTENT = {
     'https://res.cloudinary.com/dv0t9hk7/video/upload/so_0,w_1280,q_auto,f_jpg/v1797359010/3.jpg',
   hero_image_url:
     'https://images.unsplash.com/photo-1631049307264-da0ec9d70304?w=1600&h=900&fit=crop',
-  hero_image_alt: 'Shara Beddings hero',
+  hero_image_alt: 'AffordableComfort hero',
   featured_heading: 'Best of Sale',
   banner_image_url:
     'https://images.unsplash.com/photo-1631049307264-da0ec9d70304?w=1600&h=500&fit=crop',
-  banner_image_alt: 'Shara Beddings lifestyle',
+  banner_image_alt: 'AffordableComfort lifestyle',
   banner_eyebrow: 'Bedding & interiors',
   banner_title: "Everything you need for a better night's sleep.",
   banner_description:
@@ -2446,7 +2446,7 @@ app.use((error, req, res, next) => {
 
 if (require.main === module) {
   app.listen(PORT, () => {
-    console.log(`Shara Beddings API listening on port ${PORT}`);
+    console.log(`AffordableComfort API listening on port ${PORT}`);
     console.log('Database access: caller JWT only, RLS enforced, no service_role key.');
   });
 }

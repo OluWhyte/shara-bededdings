@@ -220,7 +220,7 @@ export default function ProductPage() {
   return (
     <div className="grid grid-cols-1 gap-8 md:grid-cols-2 md:gap-10">
       <Head>
-        <title>{`${product.name} | Shara Beddings`}</title>
+        <title>{`${product.name} | AffordableComfort`}</title>
         <meta
           name="description"
           content={product.short_description || product.description || product.name}

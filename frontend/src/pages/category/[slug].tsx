@@ -12,8 +12,8 @@ export default function CategoryPage() {
   return (
     <>
       <Head>
-        <title>{`${displayName} | Shara Beddings`}</title>
-        <meta name="description" content={`Shop ${displayName} at Shara Beddings & Interiors.`} />
+        <title>{`${displayName} | AffordableComfort`}</title>
+        <meta name="description" content={`Shop ${displayName} at AffordableComfort.`} />
       </Head>
 
       {router.isReady && slug ? (

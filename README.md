@@ -218,12 +218,12 @@ displayed photo when a shopper clicks a colour.
 | `src/pages/size-guide.tsx` | Size guide tables by category (`GET /api/size-guide`) |
 | `src/pages/care.tsx` | Material care cards (`GET /api/material-info`) |
 | `src/pages/login.tsx` | Customer sign-in (`/login`); preserves `?next=/cart` etc. through the auth flow |
-| `src/pages/signup.tsx` | Customer sign-up (`/signup`); emails an 8-digit verification code |
+| `src/pages/signup.tsx` | Customer sign-up (`/signup`); emails a 6-digit verification code |
 | `src/pages/verify-email.tsx` | OTP verification (`/verify-email`); redirects to `next` (`/account` by default) |
 | `src/pages/forgot-password.tsx` | Request a password-reset code (`/forgot-password`) |
 | `src/pages/reset-password.tsx` | Verify the reset code and set a new password (`/reset-password`) |
 | `src/components/auth/AuthLayout.tsx` | Shared frame for sign-in, sign-up, verification and password pages |
-| `src/components/auth/OtpInput.tsx` | 8-digit one-time-code input with paste/autofill support |
+| `src/components/auth/OtpInput.tsx` | 6-digit one-time-code input with paste/autofill support |
 | `src/lib/authRedirect.ts` | `safeNextPath()` (open-redirect guard) and `authUrl()` query builders |
 | `src/lib/useResendCooldown.ts` | Countdown hook for the 60-second OTP resend cooldown |
 | `src/pages/account.tsx` | My account: update profile form, cart and order links, sign out |
@@ -552,15 +552,15 @@ supabase db query --remote=<ref> "delete from public.products where sku like 'DE
 ```
 
 **Signing up (OTP only).** `supabase/config.toml` declares
-`auth.email.enable_confirmations = true` and `auth.email.otp_length = 8`
-(`AUTH_OTP_LENGTH = 8` in `frontend/src/lib/auth.tsx`), pushed with
+`auth.email.enable_confirmations = true` and `auth.email.otp_length = 6`
+(`AUTH_OTP_LENGTH = 6` in `frontend/src/lib/auth.tsx`), pushed with
 `supabase config push`. The flow is strictly one-time codes — no email links are
 handled:
 
 1. `/signup` collects first name and surname separately (stored in
    `profiles.first_name` / `profiles.last_name`; `profiles.full_name` is
    generated) and one password field with a show/hide eye, then calls `signUp()`;
-   Supabase emails an 8-digit code.
+   Supabase emails a 6-digit code.
 2. `/verify-email?email=…&next=…` submits it with
    `verifyOtp({ email, token, type: 'email' })`, starts the session and redirects
    to `next` — `/cart`, `/checkout` or `/account` depending on where the customer
@@ -572,7 +572,7 @@ handled:
 (`smtp.resend.com:465`, sender `AffordableComfort <info@affordablecomfort.ng>`,
 key stored only in Supabase Auth settings), and the OTP templates in
 `supabase/templates/` are installed with `supabase config push`. Both templates
-use `{{ .Token }}` only, so the email contains the 8-digit code the app asks for.
+use `{{ .Token }}` only, so the email contains the 6-digit code the app asks for.
 If you change a template, edit the file and re-push (`supabase config diff` then
 `supabase config push --remote=dlnnvvnotebhcnhsnqxh --yes`) — pushing templates
 only works while custom SMTP is configured on the project.

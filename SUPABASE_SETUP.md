@@ -188,7 +188,7 @@ backfill for accounts that predate it.
 `supabase/config.toml` declares:
 
 - `auth.email.enable_confirmations = true`
-- `auth.email.otp_length = 8` (must match `AUTH_OTP_LENGTH` in
+- `auth.email.otp_length = 6` (must match `AUTH_OTP_LENGTH` in
   `frontend/src/lib/auth.tsx`)
 
 Site URL / redirect URLs are intentionally not managed by `config.toml` because
@@ -208,7 +208,7 @@ Signup and password recovery are **OTP-only**:
 - `/forgot-password` → `/reset-password` calls
   `verifyOtp({ email, token, type: 'recovery' })`, then
   `updateUser({ password })`.
-- Codes are 8 digits and resend has a 60-second cooldown
+- Codes are 6 digits and resend has a 60-second cooldown
   (`AUTH_OTP_LENGTH` / `AUTH_RESEND_COOLDOWN_SECONDS`).
 
 Apply the config with:
@@ -219,7 +219,7 @@ supabase config push --remote=dlnnvvnotebhcnhsnqxh --yes
 ```
 
 The live project should report `enable_confirmations = true` and
-`otp_length = 8` after the push; `supabase config diff` should then be clean
+`otp_length = 6` after the push; `supabase config diff` should then be clean
 (only the masked `auth.email.smtp.pass` note remains).
 
 **Live delivery status: configured on 2026-12-18.** The production project sends
@@ -238,7 +238,7 @@ auth mail through **Resend SMTP** and the OTP templates are installed:
   `Reset your AffordableComfort password`, bodies from
   `supabase/templates/confirmation.html` / `recovery.html`. Both render
   `{{ .Token }}` only — never `{{ .ConfirmationURL }}` — so the email contains
-  the 8-digit code the pages expect.
+  the 6-digit code the pages expect.
 
 To re-apply or change templates, edit the files in `supabase/templates/`, then
 re-run the `config diff` / `config push` pair above. If the dashboard is used

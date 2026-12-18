@@ -2,8 +2,8 @@
 # push` leaves everything else untouched, so keep this file minimal.
 #
 # Email confirmation is ON and signup/recovery are OTP-only: the app expects
-# every auth email to contain the 8-digit {{ .Token }} code (no links).
-# otp_length = 8 must match AUTH_OTP_LENGTH in frontend/src/lib/auth.tsx.
+# every auth email to contain the 6-digit {{ .Token }} code (no links).
+# otp_length = 6 must match AUTH_OTP_LENGTH in frontend/src/lib/auth.tsx.
 #
 # Live delivery uses Resend SMTP (smtp.resend.com:465, user `resend`, From
 # info@affordablecomfort.ng, verified domain affordablecomfort.ng). The SMTP
@@ -15,7 +15,7 @@ project_id = "shara-bededdings"
 
 [auth.email]
 enable_confirmations = true
-otp_length = 8
+otp_length = 6
 
 # OTP bodies: both render {{ .Token }} only - never {{ .ConfirmationURL }}.
 # Applied to the live project with `supabase config push` (works once custom

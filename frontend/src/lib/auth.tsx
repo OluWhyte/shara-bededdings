@@ -12,7 +12,7 @@ import { ApiError, apiFetch } from './api';
 import { getSupabase, isSupabaseConfigured } from './supabase';
 
 /** Must match `auth.email.otp_length` in supabase/config.toml. */
-export const AUTH_OTP_LENGTH = 8;
+export const AUTH_OTP_LENGTH = 6;
 /** Matches the project's `auth.email.max_frequency` (one email per minute). */
 export const AUTH_RESEND_COOLDOWN_SECONDS = 60;
 
@@ -101,7 +101,7 @@ type AuthValue = {
     firstName?: string,
     lastName?: string
   ) => Promise<SignUpResult>;
-  /** Verifies the 8-digit code sent after sign-up and starts the session. */
+  /** Verifies the 6-digit code sent after sign-up and starts the session. */
   verifySignupOtp: (email: string, token: string) => Promise<void>;
   /** Sends a fresh sign-up verification OTP email. */
   resendSignupOtp: (email: string) => Promise<void>;

@@ -9,7 +9,7 @@ The admin functionality has two layers:
     through `/signup` and OTP verification; the default post-auth page is `/account`.
   - **`/signup`**, **`/verify-email`**, **`/forgot-password`**,
     **`/reset-password`** — customer auth journey. Sign-up and password recovery
-    use 8-digit email OTPs only (no email-link handling); `/verify-email` redirects
+    use 6-digit email OTPs only (no email-link handling); `/verify-email` redirects
     to the saved `next` destination once the code is accepted.
   - **`/admin/login`** — dedicated admin sign-in on a dark staff-only screen. A
     non-admin account is rejected and signed straight back out. Unverified staff

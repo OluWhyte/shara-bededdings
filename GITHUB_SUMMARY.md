@@ -31,7 +31,7 @@ decides every row. The single write path into `orders`/`order_items` is the
 - Storefront pages: `/`, `/product/[slug]`, `/cart`, `/checkout`, `/orders`,
   `/account`, `/login`, `/signup`, `/verify-email`, `/forgot-password`,
   `/reset-password`, `/admin`, `/admin/login`, `/size-guide`, `/care`.
-- Customer/admin auth is email + password with **8-digit OTP** verification and
+- Customer/admin auth is email + password with **6-digit OTP** verification and
   password recovery (no email links). `?next=` carries `/cart`, `/checkout` or
   `/account` through login → signup → verify; default is `/account`.
 - Signup asks for first name and surname separately (stored in
@@ -41,8 +41,9 @@ decides every row. The single write path into `orders`/`order_items` is the
   `profiles.address` (JSONB via `PUT /api/me`). Checkout pre-fills it, leaves
   every field editable for that order, and can save checkout edits back to the
   address book by default.
-- `supabase/config.toml` enables confirmations and `otp_length = 8`; OTP email
-  templates live in `supabase/templates/` for install after custom SMTP is set up.
+- `supabase/config.toml` enables confirmations and `otp_length = 6`; the OTP email
+  templates in `supabase/templates/` are applied to the live project with
+  `supabase config push` (Resend SMTP).
 - `npm test` covers API helpers (UUID, search sanitising, product payload
   parsing, storage path parsing) and SQL invariants; `npm run typecheck` and
   `npm run build` in `frontend/` pass.

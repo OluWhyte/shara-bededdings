@@ -25,7 +25,7 @@ function moveCaretToEnd(input: HTMLInputElement) {
 export default function OtpInput({
   value,
   onChange,
-  length = 8,
+  length = 6,
   disabled = false,
   invalid = false,
   autoFocus = false

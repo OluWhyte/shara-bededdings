@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import AdminLayout from '@/components/admin/AdminLayout';
-import Alert from '@/components/ui/Alert';
+import AdminToast from '@/components/admin/AdminToast';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import EmptyState from '@/components/ui/EmptyState';
 import { Select } from '@/components/ui/Field';
 import { formatPrice, toNumber, type Order } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
+import { describeError, type FriendlyError } from '@/lib/errors';
 
 const ORDER_STATUSES = ['pending', 'processing', 'shipped', 'delivered', 'cancelled'];
 const PAYMENT_STATUSES = ['pending', 'paid', 'failed', 'refunded'];
@@ -16,7 +17,7 @@ export default function AdminOrdersPage() {
 
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<FriendlyError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [statusDrafts, setStatusDrafts] = useState<
@@ -41,7 +42,7 @@ export default function AdminOrdersPage() {
         return next;
       });
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not load orders.');
+      setError(describeError(caught, 'Could not load orders.'));
     } finally {
       setLoading(false);
     }
@@ -65,7 +66,7 @@ export default function AdminOrdersPage() {
       await loadAll();
       setNotice('Order updated.');
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not update the order.');
+      setError(describeError(caught, 'Could not update the order.'));
     } finally {
       setUpdatingOrderId(null);
     }
@@ -81,16 +82,12 @@ export default function AdminOrdersPage() {
         </Button>
       }
     >
-      {error && (
-        <Alert role="alert" className="mt-4">
-          {error}
-        </Alert>
-      )}
-      {notice && (
-        <Alert tone="success" role="status" className="mt-4">
-          {notice}
-        </Alert>
-      )}
+      <AdminToast
+        error={error}
+        notice={notice}
+        onDismissError={() => setError(null)}
+        onDismissNotice={() => setNotice(null)}
+      />
 
       <div className="mt-6 space-y-4">
         {orders.length === 0 && !loading && (

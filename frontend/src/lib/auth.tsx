@@ -25,6 +25,7 @@ export type AuthErrorCode =
   | 'invalid_otp'
   | 'rate_limit'
   | 'invalid_email'
+  | 'unavailable'
   | 'unknown';
 
 export class AuthFlowError extends Error {
@@ -37,12 +38,37 @@ export class AuthFlowError extends Error {
   }
 }
 
-type SupabaseAuthError = { message: string; code?: string };
+type SupabaseAuthError = { message: string; code?: string; status?: number };
 
 export function friendlyAuthError(error: string | SupabaseAuthError): AuthFlowError {
   const message = typeof error === 'string' ? error : error.message;
   const code = typeof error === 'string' ? '' : (error.code ?? '');
+  const status = typeof error === 'string' ? null : (error.status ?? null);
   const haystack = `${code} ${message}`.toLowerCase();
+
+  // An outage is never the shopper's or the admin's fault, so say so instead of
+  // showing "Failed to fetch" or "Database error querying schema". supabase-js
+  // reports a failed fetch as status 0.
+  if (
+    status === 0 ||
+    /failed to fetch|fetch failed|network ?error|load failed/.test(haystack)
+  ) {
+    return new AuthFlowError(
+      'Cannot reach the sign-in service. Check your internet connection, then try again.',
+      'unavailable'
+    );
+  }
+  if (
+    (typeof status === 'number' && status >= 500) ||
+    /not reachable|unreachable|database error|project is paused|has been paused|paused for inactivity|pgrst00[0-3]|econnrefused|etimedout|too many clients/.test(
+      haystack
+    )
+  ) {
+    return new AuthFlowError(
+      'The sign-in service is not answering right now. Wait a minute, then try again.',
+      'unavailable'
+    );
+  }
 
   if (/email_not_confirmed|email not confirmed/.test(haystack)) {
     return new AuthFlowError('Verify your email address first.', 'email_not_confirmed');
@@ -236,6 +262,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const refreshed = await client.auth.refreshSession();
       const nextToken = refreshed.data.session?.access_token;
       if (refreshed.error || !nextToken) {
+        // A paused or unreachable database makes Supabase Auth fail too. Report
+        // that instead of telling the admin to sign in again, which would send
+        // them to a login form that cannot work until the outage clears.
+        const refreshError = refreshed.error as { status?: number; message?: string } | null;
+        const refreshStatus = refreshError?.status ?? null;
+        if (
+          refreshStatus === 0 ||
+          (typeof refreshStatus === 'number' && refreshStatus >= 500) ||
+          /not reachable|unreachable|database error|paused|pgrst00[0-3]|fetch failed|failed to fetch|econnrefused|etimedout/i.test(
+            refreshError?.message || ''
+          )
+        ) {
+          throw new ApiError('The store database is not reachable right now.', 503, {
+            code: 'DB_UNAVAILABLE'
+          });
+        }
         throw new ApiError('Your session expired. Please sign in again.', 401);
       }
       return apiFetch<T>(path, init, nextToken);

@@ -147,12 +147,39 @@ function parseProfilePayload(body) {
   return { updates };
 }
 
+// Supabase/PostgREST wording for "Postgres is unreachable or the project is
+// paused", plus the transport failure supabase-js reports (status 0) when the
+// fetch itself fails. Supabase Auth fails the same way ("Database error
+// querying schema") because it needs Postgres too.
+const DB_UNAVAILABLE_PATTERN =
+  /not reachable|unreachable|fetch failed|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|PGRST00[0-3]|database error (querying|finding|deleting)|project is paused|has been paused|paused for inactivity|too many clients|timeout (expired|acquiring)/i;
+
+function isDatabaseUnavailable(error) {
+  if (!error) return false;
+  if (error.status === 0) return true;
+  const text = `${error.code || ''} ${error.message || ''} ${error.details || ''}`;
+  if (DB_UNAVAILABLE_PATTERN.test(text)) return true;
+  // 502/503/504 come from the gateway in front of Supabase: the backend is
+  // down, which is not the caller's fault.
+  return typeof error.status === 'number' && error.status >= 502 && error.status <= 504;
+}
+
+// 503 with a machine-readable code, so the admin panel can show a "database is
+// offline" pop-up instead of blaming the admin's sign-in.
+function databaseUnavailable(res) {
+  return res.status(503).json({
+    error: 'The store database is not reachable right now. Please try again in a moment.',
+    code: 'DB_UNAVAILABLE'
+  });
+}
+
 // Sends a safe error response. The real error is logged server-side; the client
 // gets a stable message instead of raw Postgres/PostgREST text (which can leak
 // table names, constraint names and SQL fragments). Error code 'P0001' is what
 // the SQL functions raise on purpose, so its message is user-facing and passed
 // through as-is. '42501' is Postgres insufficient_privilege - the admin SQL
-// helpers raise it for non-admins.
+// helpers raise it for non-admins. Responses that the client needs to tell
+// apart carry a `code` next to the message; `error` stays the human wording.
 function fail(res, error, fallback = 'Something went wrong. Please try again.') {
   const code = error && error.code;
   console.error(
@@ -161,6 +188,7 @@ function fail(res, error, fallback = 'Something went wrong. Please try again.') 
     code ? `(code ${code})` : ''
   );
   if (res.headersSent) return;
+  if (isDatabaseUnavailable(error)) return databaseUnavailable(res);
   if (code === 'P0001') {
     return res.status(409).json({ error: error.message });
   }
@@ -193,23 +221,42 @@ function readBearerToken(req) {
   return match ? match[1].trim() : null;
 }
 
-// Verifies the JWT with Supabase Auth. Returns { caller, invalid } so callers
-// can tell "no token" apart from "bad token".
+// Verifies the JWT with Supabase Auth. Returns { caller, invalid, unavailable }
+// so callers can tell "no token" apart from "bad token" apart from "Supabase
+// itself is down".
 async function resolveCaller(req) {
   const token = readBearerToken(req);
-  if (!token) return { caller: null, invalid: false };
+  if (!token) return { caller: null, invalid: false, unavailable: false };
 
-  const { data, error } = await anonClient.auth.getUser(token);
-  if (error || !data || !data.user) return { caller: null, invalid: true };
+  let result;
+  try {
+    result = await anonClient.auth.getUser(token);
+  } catch (error) {
+    // supabase-js normally returns { error }, but a thrown transport failure
+    // means the same thing: Supabase could not be reached.
+    result = { data: null, error };
+  }
+  const { data, error } = result || {};
 
-  return { caller: { token, user: data.user }, invalid: false };
+  if (error || !data || !data.user) {
+    // A paused or unreachable database makes Supabase Auth fail too. Report
+    // that instead of claiming the token is bad, which would sign the admin
+    // out over an outage they cannot fix.
+    if (isDatabaseUnavailable(error)) {
+      return { caller: null, invalid: false, unavailable: true };
+    }
+    return { caller: null, invalid: true, unavailable: false };
+  }
+
+  return { caller: { token, user: data.user }, invalid: false, unavailable: false };
 }
 
 // Public endpoints: works with or without a token. A logged-in admin gets a
 // client that can also see inactive products; everyone else is plain anon.
 async function optionalAuth(req, res, next) {
   try {
-    const { caller, invalid } = await resolveCaller(req);
+    const { caller, invalid, unavailable } = await resolveCaller(req);
+    if (unavailable) return databaseUnavailable(res);
     if (invalid) {
       return res.status(401).json({ error: 'Invalid or expired access token' });
     }
@@ -223,7 +270,8 @@ async function optionalAuth(req, res, next) {
 
 async function requireAuth(req, res, next) {
   try {
-    const { caller } = await resolveCaller(req);
+    const { caller, unavailable } = await resolveCaller(req);
+    if (unavailable) return databaseUnavailable(res);
     if (!caller) {
       return res.status(401).json({ error: 'A valid access token is required' });
     }
@@ -240,7 +288,8 @@ async function requireAuth(req, res, next) {
 // (clear 403s); RLS enforces the same rule at the database level.
 async function requireAdmin(req, res, next) {
   try {
-    const { caller } = await resolveCaller(req);
+    const { caller, unavailable } = await resolveCaller(req);
+    if (unavailable) return databaseUnavailable(res);
     if (!caller) {
       return res.status(401).json({ error: 'A valid access token is required' });
     }
@@ -2606,6 +2655,7 @@ if (require.main === module) {
 module.exports = app;
 module.exports.helpers = {
   isUuid,
+  isDatabaseUnavailable,
   ilikeValue,
   parseProfileAddress,
   parseProfilePayload,

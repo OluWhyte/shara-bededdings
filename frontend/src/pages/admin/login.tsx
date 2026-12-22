@@ -22,6 +22,7 @@ export default function AdminLoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [resetDismissed, setResetDismissed] = useState(false);
 
   // An admin who is already signed in has no reason to see the form again.
   useEffect(() => {
@@ -113,8 +114,13 @@ export default function AdminLoginPage() {
               onSubmit={(event) => void handleSubmit(event)}
               className="space-y-4 p-5 shadow-2xl sm:p-6"
             >
-              {resetComplete && (
-                <Alert tone="success" theme="dark" role="status">
+              {resetComplete && !resetDismissed && (
+                <Alert
+                  tone="success"
+                  theme="dark"
+                  role="status"
+                  onDismiss={() => setResetDismissed(true)}
+                >
                   Password updated. Sign in with your new password.
                 </Alert>
               )}
@@ -157,7 +163,15 @@ export default function AdminLoginPage() {
               </div>
 
               {error && (
-                <Alert tone="error" theme="dark" role="alert">
+                <Alert
+                  tone="error"
+                  theme="dark"
+                  role="alert"
+                  onDismiss={() => {
+                    setError(null);
+                    setUnverifiedEmail(null);
+                  }}
+                >
                   {error}
                   {unverifiedEmail && (
                     <>

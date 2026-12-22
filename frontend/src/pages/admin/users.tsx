@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import AdminLayout from '@/components/admin/AdminLayout';
-import Alert from '@/components/ui/Alert';
+import AdminToast from '@/components/admin/AdminToast';
 import Badge from '@/components/ui/Badge';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
@@ -14,6 +14,7 @@ import {
   type AdminUserDetail
 } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
+import { describeError, formError, type FriendlyError } from '@/lib/errors';
 import { orderStatusTone, paymentStatusTone } from '@/lib/status';
 
 const USER_ROLES = ['customer', 'admin'];
@@ -95,7 +96,7 @@ function UserHistoryPanel({ detail, isSelf, authedFetch, onChanged }: DetailPane
   const [roleDraft, setRoleDraft] = useState('customer');
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingRole, setSavingRole] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<FriendlyError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   // Re-fill the form whenever fresh detail arrives (first open, or after a
@@ -123,18 +124,20 @@ function UserHistoryPanel({ detail, isSelf, authedFetch, onChanged }: DetailPane
     const country = addressForm.country.trim();
 
     if (!first) {
-      setError('Enter a first name.');
+      setError(formError('Enter a first name.'));
       return;
     }
     if (!last) {
-      setError('Enter a surname.');
+      setError(formError('Enter a surname.'));
       return;
     }
     // The address is optional, but once any line is filled it must be complete.
     const wantsAddress = Boolean(line1 || line2 || city || region || postalCode || country);
     if (wantsAddress && (!line1 || !city || !country)) {
       setError(
-        'A saved address needs a street, a city and a country. Clear every address field to remove it.'
+        formError(
+          'A saved address needs a street, a city and a country. Clear every address field to remove it.'
+        )
       );
       return;
     }
@@ -162,7 +165,7 @@ function UserHistoryPanel({ detail, isSelf, authedFetch, onChanged }: DetailPane
       await onChanged();
       setNotice('Profile updated.');
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not save the profile.');
+      setError(describeError(caught, 'Could not save the profile.'));
     } finally {
       setSavingProfile(false);
     }
@@ -182,7 +185,7 @@ function UserHistoryPanel({ detail, isSelf, authedFetch, onChanged }: DetailPane
         `Role updated to ${roleDraft}. The user must sign out and back in before the new role takes effect.`
       );
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not update the role.');
+      setError(describeError(caught, 'Could not update the role.'));
     } finally {
       setSavingRole(false);
     }
@@ -193,12 +196,12 @@ function UserHistoryPanel({ detail, isSelf, authedFetch, onChanged }: DetailPane
 
   return (
     <div className="space-y-4">
-      {error && <Alert role="alert">{error}</Alert>}
-      {notice && (
-        <Alert tone="success" role="status">
-          {notice}
-        </Alert>
-      )}
+      <AdminToast
+        error={error}
+        notice={notice}
+        onDismissError={() => setError(null)}
+        onDismissNotice={() => setNotice(null)}
+      />
 
       <div className="grid gap-4 lg:grid-cols-2">
         <section>
@@ -456,14 +459,14 @@ export default function AdminUsersPage() {
 
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<FriendlyError | null>(null);
   const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
 
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [details, setDetails] = useState<Record<string, AdminUserDetail>>({});
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
-  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<FriendlyError | null>(null);
 
   const loadAll = useCallback(
     async (term: string) => {
@@ -475,7 +478,7 @@ export default function AdminUsersPage() {
         const nextUsers = await authedFetch<AdminUser[]>(`/api/admin/users${query}`);
         setUsers(nextUsers);
       } catch (caught) {
-        setError(caught instanceof Error ? caught.message : 'Could not load users.');
+        setError(describeError(caught, 'Could not load users.'));
       } finally {
         setLoading(false);
       }
@@ -495,7 +498,7 @@ export default function AdminUsersPage() {
         const detail = await authedFetch<AdminUserDetail>(`/api/admin/users/${userId}`);
         setDetails((current) => ({ ...current, [userId]: detail }));
       } catch (caught) {
-        setDetailError(caught instanceof Error ? caught.message : 'Could not load this user.');
+        setDetailError(describeError(caught, 'Could not load this user.'));
       } finally {
         setDetailLoadingId((current) => (current === userId ? null : current));
       }
@@ -546,11 +549,13 @@ export default function AdminUsersPage() {
         </Button>
       }
     >
-      {error && (
-        <Alert role="alert" className="mt-4">
-          {error}
-        </Alert>
-      )}
+      <AdminToast
+        error={error ?? detailError}
+        onDismissError={() => {
+          setError(null);
+          setDetailError(null);
+        }}
+      />
 
       <form onSubmit={submitSearch} className="mt-6 flex flex-wrap items-end gap-2">
         <label className="min-w-0 flex-1 basis-60">
@@ -626,11 +631,6 @@ export default function AdminUsersPage() {
 
               {expanded && (
                 <div className="mt-4 border-t border-line pt-4">
-                  {detailError && (
-                    <Alert role="alert" className="mb-4">
-                      {detailError}
-                    </Alert>
-                  )}
                   {detailLoadingId === account.id && !detail && <Skeleton className="h-40" />}
                   {detail && (
                     <UserHistoryPanel

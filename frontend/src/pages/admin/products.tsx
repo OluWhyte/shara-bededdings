@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import AdminLayout from '@/components/admin/AdminLayout';
-import Alert from '@/components/ui/Alert';
+import AdminToast from '@/components/admin/AdminToast';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import EmptyState from '@/components/ui/EmptyState';
@@ -26,6 +26,7 @@ import {
   type Product
 } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
+import { describeError, type FriendlyError } from '@/lib/errors';
 import { colorSwatchHex } from '@/lib/productColors';
 
 type ProductForm = {
@@ -205,7 +206,7 @@ export default function AdminProductsPage() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<FriendlyError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -233,7 +234,7 @@ export default function AdminProductsPage() {
       setCategories(nextCategories);
       setProducts(nextProducts);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not load products.');
+      setError(describeError(caught, 'Could not load products.'));
     } finally {
       setLoading(false);
     }
@@ -333,9 +334,7 @@ export default function AdminProductsPage() {
         showOnHomepage ? 'Product shown on the homepage.' : 'Product hidden from the homepage.'
       );
     } catch (caught) {
-      setError(
-        caught instanceof Error ? caught.message : 'Could not update homepage visibility.'
-      );
+      setError(describeError(caught, 'Could not update homepage visibility.'));
     } finally {
       setHomepageSavingId(null);
     }
@@ -405,7 +404,7 @@ export default function AdminProductsPage() {
       await loadAll();
       setNotice(message);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not save the product.');
+      setError(describeError(caught, 'Could not save the product.'));
     } finally {
       setSaving(false);
     }
@@ -421,7 +420,7 @@ export default function AdminProductsPage() {
       await loadAll();
       setNotice('Product deleted.');
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not delete the product.');
+      setError(describeError(caught, 'Could not delete the product.'));
     }
   }
 
@@ -440,7 +439,7 @@ export default function AdminProductsPage() {
       await loadAll();
       setNotice('Photo removed.');
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not remove the photo.');
+      setError(describeError(caught, 'Could not remove the photo.'));
     }
   }
 
@@ -506,16 +505,12 @@ export default function AdminProductsPage() {
         </div>
       }
     >
-      {error && (
-        <Alert role="alert" className="mt-4">
-          {error}
-        </Alert>
-      )}
-      {notice && (
-        <Alert tone="success" role="status" className="mt-4">
-          {notice}
-        </Alert>
-      )}
+      <AdminToast
+        error={error}
+        notice={notice}
+        onDismissError={() => setError(null)}
+        onDismissNotice={() => setNotice(null)}
+      />
 
       <div className="mt-6 space-y-8">
         {/* ── Add / Edit product modal ── */}

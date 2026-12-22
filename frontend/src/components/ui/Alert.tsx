@@ -22,6 +22,8 @@ function alertClass(tone: AlertTone, theme: AlertTheme): string {
 type Props = HTMLAttributes<HTMLDivElement> & {
   tone?: AlertTone;
   theme?: AlertTheme;
+  /** Adds a close button when provided. */
+  onDismiss?: () => void;
 };
 
 /** Notice for errors, confirmations and configuration warnings. */
@@ -29,9 +31,42 @@ export default function Alert({
   tone = 'error',
   theme = 'light',
   className = '',
+  onDismiss,
+  children,
   ...props
 }: Props) {
+  const classes = alertClass(tone, theme);
+
+  if (!onDismiss) {
+    return (
+      <div className={`${classes} break-words ${className}`.trim()} {...props}>
+        {children}
+      </div>
+    );
+  }
+
   return (
-    <div className={`${alertClass(tone, theme)} break-words ${className}`.trim()} {...props} />
+    <div className={`${classes} flex items-start gap-3 ${className}`.trim()} {...props}>
+      <div className="min-w-0 flex-1 break-words">{children}</div>
+      <button
+        type="button"
+        onClick={onDismiss}
+        aria-label="Close message"
+        className={`-mr-1 -mt-0.5 shrink-0 rounded-control p-1 opacity-70 transition-opacity hover:opacity-100 focus-visible:opacity-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-current ${theme === 'dark' ? 'text-sand-300' : 'text-muted'}`}
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={2}
+          strokeLinecap="round"
+          className="h-4 w-4"
+          aria-hidden
+        >
+          <line x1="6" y1="6" x2="18" y2="18" />
+          <line x1="18" y1="6" x2="6" y2="18" />
+        </svg>
+      </button>
+    </div>
   );
 }

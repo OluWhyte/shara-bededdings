@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import AdminLayout from '@/components/admin/AdminLayout';
-import Alert from '@/components/ui/Alert';
+import AdminToast from '@/components/admin/AdminToast';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import LinkButton from '@/components/ui/LinkButton';
@@ -12,6 +12,7 @@ import {
   fieldLabelClass
 } from '@/components/ui/Field';
 import { useAuth } from '@/lib/auth';
+import { describeError, type FriendlyError } from '@/lib/errors';
 import {
   DEFAULT_LANDING_CONTENT,
   LANDING_FIELDS,
@@ -95,7 +96,7 @@ export default function AdminLandingPage() {
   const [fileInputKey, setFileInputKey] = useState(0);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<FriendlyError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadContent = useCallback(async () => {
@@ -111,7 +112,7 @@ export default function AdminLandingPage() {
       setFiles(EMPTY_FILES);
       setFileInputKey((key) => key + 1);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not load landing page content.');
+      setError(describeError(caught, 'Could not load landing page content.'));
     } finally {
       setLoading(false);
     }
@@ -151,7 +152,7 @@ export default function AdminLandingPage() {
       setFileInputKey((key) => key + 1);
       setNotice('Landing page updated. Changes are live on the storefront.');
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not save landing page content.');
+      setError(describeError(caught, 'Could not save landing page content.'));
     } finally {
       setSaving(false);
     }
@@ -167,16 +168,12 @@ export default function AdminLandingPage() {
         </LinkButton>
       }
     >
-      {error && (
-        <Alert role="alert" className="mt-4">
-          {error}
-        </Alert>
-      )}
-      {notice && (
-        <Alert tone="success" role="status" className="mt-4">
-          {notice}
-        </Alert>
-      )}
+      <AdminToast
+        error={error}
+        notice={notice}
+        onDismissError={() => setError(null)}
+        onDismissNotice={() => setNotice(null)}
+      />
 
       <form onSubmit={(event) => void saveContent(event)} className="mt-6 space-y-6">
         <Card as="section" className="p-4 sm:p-5">

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import AdminLayout from '@/components/admin/AdminLayout';
-import Alert from '@/components/ui/Alert';
+import AdminToast from '@/components/admin/AdminToast';
 import Badge from '@/components/ui/Badge';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
@@ -14,6 +14,7 @@ import {
   type Product
 } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
+import { describeError, type FriendlyError } from '@/lib/errors';
 import { orderStatusTone, paymentStatusTone } from '@/lib/status';
 
 function StatCard({ label, value, hint }: { label: string; value: string; hint: string }) {
@@ -32,7 +33,7 @@ export default function AdminDashboardPage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<FriendlyError | null>(null);
 
   const loadAll = useCallback(async () => {
     if (!user || !isAdmin) return;
@@ -46,7 +47,7 @@ export default function AdminDashboardPage() {
       setProducts(nextProducts);
       setOrders(nextOrders);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not load admin data.');
+      setError(describeError(caught, 'Could not load admin data.'));
     } finally {
       setLoading(false);
     }
@@ -91,11 +92,7 @@ export default function AdminDashboardPage() {
         </Button>
       }
     >
-      {error && (
-        <Alert role="alert" className="mt-4">
-          {error}
-        </Alert>
-      )}
+      <AdminToast error={error} onDismissError={() => setError(null)} />
       <div className="mt-6 grid grid-cols-2 gap-4 xl:grid-cols-4">
         <StatCard
           label="Products"

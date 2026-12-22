@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import AdminLayout from '@/components/admin/AdminLayout';
-import Alert from '@/components/ui/Alert';
+import AdminToast from '@/components/admin/AdminToast';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import { Input, fieldLabelClass } from '@/components/ui/Field';
@@ -10,6 +10,7 @@ import {
   type DeliverySettings
 } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
+import { describeError, type FriendlyError } from '@/lib/errors';
 
 type DeliveryForm = {
   ngn_delivery_fee: string;
@@ -41,7 +42,7 @@ export default function AdminDeliveryPage() {
   );
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<FriendlyError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadSettings = useCallback(async () => {
@@ -53,7 +54,7 @@ export default function AdminDeliveryPage() {
       const next = await authedFetch<DeliverySettings>('/api/admin/delivery-settings');
       setForm(toForm({ ...DEFAULT_DELIVERY_SETTINGS, ...next }));
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not load delivery settings.');
+      setError(describeError(caught, 'Could not load delivery settings.'));
     } finally {
       setLoading(false);
     }
@@ -86,7 +87,7 @@ export default function AdminDeliveryPage() {
       setForm(toForm({ ...DEFAULT_DELIVERY_SETTINGS, ...saved }));
       setNotice('Delivery settings saved. New orders use these fees immediately.');
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not save delivery settings.');
+      setError(describeError(caught, 'Could not save delivery settings.'));
     } finally {
       setSaving(false);
     }
@@ -97,16 +98,12 @@ export default function AdminDeliveryPage() {
       title="Delivery fee"
       subtitle="Set the delivery fee for each currency and an optional free-delivery threshold."
     >
-      {error && (
-        <Alert role="alert" className="mt-4">
-          {error}
-        </Alert>
-      )}
-      {notice && (
-        <Alert tone="success" role="status" className="mt-4">
-          {notice}
-        </Alert>
-      )}
+      <AdminToast
+        error={error}
+        notice={notice}
+        onDismissError={() => setError(null)}
+        onDismissNotice={() => setNotice(null)}
+      />
 
       <form onSubmit={(event) => void saveSettings(event)} className="mt-6 space-y-6">
         <Card as="section" className="p-4 sm:p-5">

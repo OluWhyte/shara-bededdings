@@ -9,6 +9,7 @@ process.env.SUPABASE_PUBLISHABLE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY || '
 const app = require('../server');
 const {
   isUuid,
+  isDatabaseUnavailable,
   ilikeValue,
   parseProfileAddress,
   parseProfilePayload,
@@ -37,6 +38,29 @@ test('isUuid accepts only canonical UUIDs', () => {
   assert.equal(isUuid('3f1c2a4e-5b6d-4c7e-8f90-123456789abc0'), false);
   assert.equal(isUuid(undefined), false);
   assert.equal(isUuid(42), false);
+});
+
+test('isDatabaseUnavailable recognises transport failures and paused projects', () => {
+  // supabase-js reports a failed fetch as status 0.
+  assert.equal(isDatabaseUnavailable({ status: 0, message: 'TypeError: fetch failed' }), true);
+  // Supabase Auth cannot reach Postgres either when the project is paused.
+  assert.equal(
+    isDatabaseUnavailable({ status: 500, message: 'Database error querying schema' }),
+    true
+  );
+  // PostgREST connection pool codes, and the wording a paused project returns.
+  assert.equal(isDatabaseUnavailable({ code: 'PGRST003', message: 'timeout' }), true);
+  assert.equal(isDatabaseUnavailable({ message: 'The database is currently not reachable' }), true);
+  // A gateway 5xx means the backend behind Supabase is down.
+  assert.equal(isDatabaseUnavailable({ status: 503, message: 'Service Unavailable' }), true);
+
+  // Ordinary caller mistakes and rule violations stay as they were.
+  assert.equal(isDatabaseUnavailable({ status: 400, message: 'name is required' }), false);
+  assert.equal(isDatabaseUnavailable({ status: 401, message: 'Invalid JWT' }), false);
+  assert.equal(isDatabaseUnavailable({ code: 'P0001', message: 'Not enough stock' }), false);
+  assert.equal(isDatabaseUnavailable({ code: '23505', message: 'duplicate key value' }), false);
+  assert.equal(isDatabaseUnavailable(null), false);
+  assert.equal(isDatabaseUnavailable(undefined), false);
 });
 
 test('ilikeValue neutralises PostgREST filter punctuation', () => {

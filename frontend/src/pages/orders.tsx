@@ -1,10 +1,20 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Head from 'next/head';
 import Link from 'next/link';
+import { useRouter } from 'next/router';
+import Alert from '@/components/ui/Alert';
+import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import LinkButton from '@/components/ui/LinkButton';
 import Skeleton from '@/components/ui/Skeleton';
-import { ApiError, formatPrice, toNumber, type Order } from '@/lib/api';
+import {
+  ApiError,
+  formatPrice,
+  startOrderPayment,
+  toNumber,
+  verifyPaymentReference,
+  type Order
+} from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 
 type TabId = 'ongoing' | 'delivered' | 'cancelled' | 'returned';
@@ -44,12 +54,77 @@ function StatusBadge({ status }: { status: Order['status'] }) {
   );
 }
 
+function PaymentBadge({ status }: { status: Order['payment_status'] }) {
+  const styles: Record<Order['payment_status'], string> = {
+    paid:     'bg-success-50 text-success-700',
+    pending:  'bg-sand-100 text-sand-700',
+    failed:   'bg-danger-50 text-danger-700',
+    refunded: 'bg-blue-50 text-blue-700',
+  };
+  const labels: Record<Order['payment_status'], string> = {
+    paid:     'Paid',
+    pending:  'Payment pending',
+    failed:   'Payment failed',
+    refunded: 'Refunded',
+  };
+  return (
+    <span className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-medium ${styles[status]}`}>
+      {labels[status]}
+    </span>
+  );
+}
+
+type PaymentNotice = { tone: 'success' | 'warning' | 'error'; message: string };
+
+/** A channel code from the gateway ("bank_transfer") as readable text. */
+function channelLabel(channel: string | null | undefined): string | null {
+  if (!channel) return null;
+  return channel.replace(/_/g, ' ');
+}
+
+/**
+ * Whether the shopper may (re)start hosted checkout for this order. Cancelled
+ * and already-settled orders are never offered a pay button; the API refuses
+ * them anyway (409), this just keeps the button off the card.
+ */
+function canPayOnline(order: Order): boolean {
+  if (order.status === 'cancelled') return false;
+  return order.payment_status === 'pending' || order.payment_status === 'failed';
+}
+
+/**
+ * The payment reference Paystack puts on the return URL. Paystack appends
+ * `?trxref=<ref>&reference=<ref>`, but a repeated or malformed parameter can
+ * arrive as an array (or with its tail glued on), so normalise before verifying
+ * — otherwise the confirmation step would be skipped silently.
+ */
+function paymentReferenceFromQuery(query: {
+  reference?: string | string[] | undefined;
+  trxref?: string | string[] | undefined;
+}): string | null {
+  for (const value of [query.reference, query.trxref]) {
+    const candidates = Array.isArray(value) ? value : value ? [value] : [];
+    for (const candidate of candidates) {
+      const cleaned = String(candidate).split('?')[0].trim();
+      if (cleaned) return cleaned;
+    }
+  }
+  return null;
+}
+
 export default function OrdersPage() {
+  const router = useRouter();
   const { user, loading: authLoading, configured, authedFetch } = useAuth();
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>('ongoing');
+  // Paystack returns the shopper to /orders?reference=…; the reference is
+  // verified with the API before anything is shown as paid.
+  const [confirming, setConfirming] = useState(false);
+  const [notice, setNotice] = useState<PaymentNotice | null>(null);
+  const [payingOrderId, setPayingOrderId] = useState<string | null>(null);
+  const checkedReference = useRef<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -69,6 +144,107 @@ export default function OrdersPage() {
     if (user) void load();
     else { setOrders([]); setLoading(false); }
   }, [user, load]);
+
+  // Confirms a payment reference with the API. The API asks Paystack what really
+  // happened and settles the order through the restricted database role, so the
+  // status shown here always comes from the server, never from the URL.
+  const confirmPayment = useCallback(
+    async (paymentReference: string) => {
+      setConfirming(true);
+      setNotice(null);
+      try {
+        const result = await verifyPaymentReference(authedFetch, paymentReference);
+        const orderRef = (result.order_id || '').slice(0, 8).toUpperCase();
+        if (result.status === 'paid') {
+          setNotice({
+            tone: 'success',
+            message: orderRef
+              ? `Payment confirmed for order #${orderRef}. Thank you — we will arrange delivery shortly.`
+              : 'Payment confirmed. Thank you — we will arrange delivery shortly.'
+          });
+        } else if (result.status === 'pending') {
+          setNotice({
+            tone: 'warning',
+            message:
+              result.error ||
+              'We have not received confirmation of this payment yet. If you were charged, it can take a few minutes — refresh this page shortly.'
+          });
+        } else {
+          setNotice({
+            tone: 'error',
+            message:
+              result.error || 'The payment was not successful. You can try paying again below.'
+          });
+        }
+      } catch (caught) {
+        setNotice({
+          tone: 'error',
+          message: caught instanceof Error ? caught.message : 'Could not confirm the payment.'
+        });
+      } finally {
+        setConfirming(false);
+        void load();
+        // Drop ?reference= so a refresh does not verify the same payment again.
+        void router.replace('/orders', undefined, { shallow: true });
+      }
+    },
+    [authedFetch, load, router]
+  );
+
+  // Paystack sends the shopper back here with ?trxref=…&reference=…; verify once.
+  const returnReference = router.isReady ? paymentReferenceFromQuery(router.query) : null;
+  useEffect(() => {
+    if (!user || !returnReference) return;
+    if (checkedReference.current === returnReference) return;
+    checkedReference.current = returnReference;
+    void confirmPayment(returnReference);
+  }, [returnReference, user, confirmPayment]);
+
+  // Checkout sends the shopper here with ?placed=<orderId> when the order was
+  // saved but hosted checkout could not be started. Say so once, so an unpaid
+  // order is never mistaken for a paid one; "Pay now" on the card retries it.
+  useEffect(() => {
+    if (!router.isReady || !user) return;
+    const placed = typeof router.query.placed === 'string' ? router.query.placed : null;
+    if (!placed) return;
+    setNotice({
+      tone: 'warning',
+      message: `Order #${placed.slice(0, 8).toUpperCase()} was saved, but the online payment could not be started. Use "Pay now" below to try again.`
+    });
+    // Drop ?placed= so a refresh does not show the notice again.
+    void router.replace('/orders', undefined, { shallow: true });
+  }, [router.isReady, router.query.placed, user, router]);
+
+  // Starts (or restarts) hosted checkout for an unpaid order and sends the
+  // browser to Paystack's page. The API decides the amount from the order row.
+  const payNow = useCallback(
+    async (order: Order) => {
+      setPayingOrderId(order.id);
+      setNotice(null);
+      try {
+        const started = await startOrderPayment(authedFetch, order.id);
+        if (!started.authorization_url) {
+          throw new Error('The payment page could not be opened. Please try again.');
+        }
+        window.location.assign(started.authorization_url);
+      } catch (caught) {
+        if (caught instanceof ApiError && (caught.status === 409 || caught.status === 503)) {
+          // Already paid/cancelled/refunded, or payments are switched off: show
+          // the API's explanation and refresh so the card shows the real state.
+          setNotice({ tone: 'warning', message: caught.message });
+          if (caught.status === 409) void load();
+        } else {
+          setNotice({
+            tone: 'error',
+            message: caught instanceof Error ? caught.message : 'Could not start the payment.'
+          });
+        }
+      } finally {
+        setPayingOrderId(null);
+      }
+    },
+    [authedFetch, load]
+  );
 
   if (authLoading) return <Skeleton className="mx-auto h-64 max-w-3xl" />;
 
@@ -125,6 +301,25 @@ export default function OrdersPage() {
           <Card className="mb-4 p-4 text-sm text-danger-600">{error}</Card>
         )}
 
+        {/* Payment confirmation in flight (returning from Paystack) */}
+        {confirming && (
+          <Card className="mb-4 p-4 text-sm text-muted" role="status">
+            Confirming your payment with the payment provider…
+          </Card>
+        )}
+
+        {/* Payment result of the ?reference= confirmation */}
+        {notice && (
+          <Alert
+            tone={notice.tone}
+            role={notice.tone === 'error' ? 'alert' : 'status'}
+            className="mb-4"
+            onDismiss={() => setNotice(null)}
+          >
+            {notice.message}
+          </Alert>
+        )}
+
         {/* Loading */}
         {loading && (
           <div className="space-y-4">
@@ -170,8 +365,22 @@ export default function OrdersPage() {
                     <p className="mt-1 font-semibold text-ink">
                       {formatPrice(toNumber(order.total), order.currency)}
                     </p>
+                    {order.paid_at && (
+                      <p className="mt-1 text-xs text-faint">
+                        Paid{' '}
+                        {new Date(order.paid_at).toLocaleDateString('en-NG', {
+                          day: 'numeric', month: 'short', year: 'numeric',
+                        })}
+                        {channelLabel(order.payment_channel)
+                          ? ` · ${channelLabel(order.payment_channel)}`
+                          : ''}
+                      </p>
+                    )}
                   </div>
-                  <StatusBadge status={order.status} />
+                  <div className="flex shrink-0 flex-col items-end gap-1">
+                    <StatusBadge status={order.status} />
+                    <PaymentBadge status={order.payment_status} />
+                  </div>
                 </div>
 
                 {order.order_items && order.order_items.length > 0 && (
@@ -205,19 +414,22 @@ export default function OrdersPage() {
                   </div>
                 )}
 
-                <div className="mt-4 flex flex-wrap gap-2">
-                  <a
-                    href={`https://wa.me/2349021376882?text=Hi%2C%20I%20want%20to%20enquire%20about%20order%20%23${order.id.slice(0, 8).toUpperCase()}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-control border border-line px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:bg-canvas hover:text-ink"
-                  >
-                    <svg viewBox="0 0 24 24" fill="currentColor" className="h-3.5 w-3.5 text-[#25D366]" aria-hidden>
-                      <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 0 1-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 0 1-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 0 1 2.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0 0 12.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 0 0 5.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 0 0-3.48-8.413z" />
-                    </svg>
-                    Enquire on WhatsApp
-                  </a>
-                </div>
+                {canPayOnline(order) && (
+                  <div className="mt-4 flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="primary"
+                      size="md"
+                      onClick={() => void payNow(order)}
+                      disabled={payingOrderId === order.id}
+                    >
+                      {payingOrderId === order.id
+                        ? 'Opening payment page…'
+                        : order.payment_status === 'failed'
+                          ? 'Try payment again'
+                          : 'Pay now'}
+                    </Button>
+                  </div>
+                )}
               </Card>
             ))}
           </div>

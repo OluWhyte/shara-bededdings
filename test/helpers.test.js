@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 
 // server.js throws at import time when Supabase env is missing. The helpers under
 // test never touch the network, so placeholders are enough.
@@ -10,7 +11,8 @@ const app = require('../server');
 const {
   isUuid,
   isDatabaseUnavailable,
-  ilikeValue,
+  cronRequestAuthorized,
+  ilikePattern,
   parseProfileAddress,
   parseProfilePayload,
   parseProductPayload,
@@ -28,7 +30,33 @@ const {
   summarizeRatings,
   summarizeReviewEligibility,
   DEFAULT_LANDING_CONTENT,
-  DEFAULT_DELIVERY_SETTINGS
+  DEFAULT_DELIVERY_SETTINGS,
+  paystackConfigured,
+  paystackSecretKey,
+  supportedCurrencies,
+  paymentChannels,
+  storefrontUrl,
+  paymentCallbackUrl,
+  toMinorUnits,
+  newPaymentReference,
+  paymentReferenceIsValid,
+  signatureIsValid,
+  readVerifyResponse,
+  parseWebhookEvent,
+  evaluatePayment,
+  mismatchNote,
+  orderPaymentWindowMinutes,
+  initializeTransaction,
+  verifyTransaction,
+  databaseSsl,
+  normalizeDatabaseUrl,
+  databaseConfigured,
+  deliveryFee,
+  orderTotals,
+  roundMoney,
+  normalizeOrderCurrency,
+  currencyLabel,
+  profileNamesFromUser
 } = app.helpers;
 
 test('isUuid accepts only canonical UUIDs', () => {
@@ -63,18 +91,20 @@ test('isDatabaseUnavailable recognises transport failures and paused projects', 
   assert.equal(isDatabaseUnavailable(undefined), false);
 });
 
-test('ilikeValue neutralises PostgREST filter punctuation', () => {
-  assert.equal(ilikeValue('sheets'), '"%sheets%"');
-  assert.equal(ilikeValue('a,b'), '"%a b%"');
-  assert.equal(ilikeValue('star(*)'), '"%star%"');
-  assert.equal(ilikeValue('50%_off'), '"%50 off%"');
-  assert.equal(ilikeValue('say "hi"'), '"%say hi%"');
-  // ':' and ',' are stripped; '.' is harmless once the value is double-quoted.
-  assert.equal(ilikeValue('name:eq.anything'), '"%name eq.anything%"');
-  assert.equal(ilikeValue('   '), null);
-  assert.equal(ilikeValue(null), null);
-  assert.equal(ilikeValue(undefined), null);
-  assert.equal(ilikeValue('x'.repeat(200)), `"%${'x'.repeat(100)}%"`);
+test('ilikePattern escapes SQL LIKE wildcards so a search term stays literal', () => {
+  assert.equal(ilikePattern('sheets'), '%sheets%');
+  // `%`, `_` and `\` are made literal with the default LIKE escape character.
+  assert.equal(ilikePattern('50%_off'), '%50\\%\\_off%');
+  assert.equal(ilikePattern('back\\slash'), '%back\\\\slash%');
+  // Commas, quotes and parentheses are ordinary characters in a bound LIKE
+  // parameter (no PostgREST filter syntax to break any more).
+  assert.equal(ilikePattern('a,b'), '%a,b%');
+  assert.equal(ilikePattern('star(*)'), '%star(*)%');
+  assert.equal(ilikePattern('   '), null);
+  assert.equal(ilikePattern(null), null);
+  assert.equal(ilikePattern(undefined), null);
+  assert.equal(ilikePattern('  padded  '), '%padded%');
+  assert.equal(ilikePattern('x'.repeat(200)), `%${'x'.repeat(100)}%`);
 });
 
 const CATALOGUE = [
@@ -762,4 +792,563 @@ test('parseProfilePayload accepts only supported profile fields', () => {
     parseProfilePayload({ address: { line1: '12 Adeola Street', city: 'Lagos' } }).error,
     'Country is required'
   );
+});
+
+// ---------------------------------------------------------------------------
+// Online payment (Paystack hosted checkout) - payments.js
+// ---------------------------------------------------------------------------
+
+const ORDER_ID = '3f1c2a4e-5b6d-4c7e-8f90-123456789abc';
+const REFERENCE = 'SB-3f1c2a4e-abcdefabcdefabcdefabcdef';
+
+test('toMinorUnits converts an order total to the gateway subunit', () => {
+  assert.equal(toMinorUnits(12500), 1250000);
+  assert.equal(toMinorUnits(12500.5), 1250050);
+  // decimal(10, 2) totals arrive as strings over JSON, and binary noise such as
+  // 0.29 * 100 = 28.999999999999996 must not become 28 kobo.
+  assert.equal(toMinorUnits('19.99'), 1999);
+  assert.equal(toMinorUnits('0.29'), 29);
+
+  // Anything that is not a positive amount is refused, never rounded to zero.
+  assert.equal(toMinorUnits(0), null);
+  assert.equal(toMinorUnits(-5), null);
+  assert.equal(toMinorUnits('abc'), null);
+  assert.equal(toMinorUnits(''), null);
+  assert.equal(toMinorUnits(null), null);
+  assert.equal(toMinorUnits(undefined), null);
+});
+
+test('newPaymentReference embeds the order id and 96 random bits', () => {
+  const reference = newPaymentReference(ORDER_ID);
+  assert.match(reference, /^SB-3f1c2a4e-[0-9a-f]{24}$/);
+  assert.equal(paymentReferenceIsValid(reference), true);
+  assert.notEqual(newPaymentReference(ORDER_ID), newPaymentReference(ORDER_ID));
+
+  assert.equal(paymentReferenceIsValid('SB-3f1c2a4e-zzzz'), false);
+  assert.equal(paymentReferenceIsValid('PAY-123'), false);
+  assert.equal(paymentReferenceIsValid(''), false);
+  assert.equal(paymentReferenceIsValid(undefined), false);
+  assert.equal(paymentReferenceIsValid(`${REFERENCE}0`), false);
+});
+
+test('signatureIsValid checks the HMAC-SHA512 of the exact posted bytes', () => {
+  const secret = 'sk_test_example';
+  const body = Buffer.from(JSON.stringify({ event: 'charge.success', data: { reference: REFERENCE } }));
+  const digest = crypto.createHmac('sha512', secret).update(body).digest('hex');
+
+  assert.equal(signatureIsValid(body, digest, secret), true);
+  assert.equal(signatureIsValid(body, digest.toUpperCase(), secret), true);
+
+  // One extra byte, the wrong key or a missing header all fail closed.
+  assert.equal(signatureIsValid(Buffer.concat([body, Buffer.from(' ')]), digest, secret), false);
+  assert.equal(signatureIsValid(body, digest, 'sk_test_other'), false);
+  assert.equal(signatureIsValid(body, '', secret), false);
+  assert.equal(signatureIsValid(body, digest, ''), false);
+  assert.equal(signatureIsValid(Buffer.alloc(0), digest, secret), false);
+  assert.equal(signatureIsValid(body, 'not-hex', secret), false);
+});
+
+test('evaluatePayment only settles a success whose amount and currency match', () => {
+  const order = { total: '12500.00', currency: 'NGN' };
+  const verified = {
+    reference: REFERENCE,
+    status: 'success',
+    amountCents: 1250000,
+    currency: 'NGN',
+    channel: 'card',
+    gatewayResponse: 'Approved',
+    paidAt: '2026-01-01T00:00:00.000Z'
+  };
+
+  assert.equal(evaluatePayment(verified, order).outcome, 'paid');
+  // A different amount or currency never settles, however successful it was.
+  assert.equal(evaluatePayment({ ...verified, amountCents: 1250001 }, order).outcome, 'mismatch');
+  assert.equal(evaluatePayment({ ...verified, amountCents: null }, order).outcome, 'mismatch');
+  assert.equal(evaluatePayment({ ...verified, currency: 'USD' }, order).outcome, 'mismatch');
+
+  // Final failures close the attempt; anything in flight stays pending.
+  assert.equal(evaluatePayment({ ...verified, status: 'failed' }, order).outcome, 'failed');
+  assert.equal(evaluatePayment({ ...verified, status: 'abandoned' }, order).outcome, 'failed');
+  assert.equal(evaluatePayment({ ...verified, status: 'ongoing' }, order).outcome, 'pending');
+  // The gateway said nothing at all.
+  assert.equal(evaluatePayment(null, order).outcome, 'pending');
+  // Webhook path: no order row in hand, so the database re-checks the amount.
+  assert.equal(evaluatePayment(verified, null).outcome, 'paid');
+  assert.equal(evaluatePayment({ ...verified, status: 'failed' }, null).outcome, 'failed');
+});
+
+test('readVerifyResponse and parseWebhookEvent normalise gateway payloads', () => {
+  const data = {
+    reference: REFERENCE,
+    status: 'SUCCESS',
+    amount: 1250000,
+    currency: 'ngn',
+    channel: 'card',
+    gateway_response: 'Approved',
+    paid_at: '2026-01-01T00:00:00.000Z'
+  };
+
+  const verified = readVerifyResponse({ status: true, message: 'Verification successful', data });
+  assert.equal(verified.reference, REFERENCE);
+  assert.equal(verified.status, 'success');
+  assert.equal(verified.amountCents, 1250000);
+  assert.equal(verified.currency, 'NGN');
+  assert.equal(verified.channel, 'card');
+
+  // A response that is not a gateway success is 'unknown', never paid.
+  assert.equal(readVerifyResponse({ status: false, data }), null);
+  assert.equal(readVerifyResponse(null), null);
+  // An amount that is not an integer is not a figure we will settle.
+  assert.equal(readVerifyResponse({ status: true, data: { ...data, amount: '1250000' } }).amountCents, null);
+
+  const event = parseWebhookEvent({ event: 'charge.success', data });
+  assert.equal(event.event, 'charge.success');
+  assert.equal(event.reference, REFERENCE);
+  assert.equal(event.amountCents, 1250000);
+  assert.equal(parseWebhookEvent({ event: 'charge.success' }), null);
+  assert.equal(parseWebhookEvent(null), null);
+});
+
+test('payment settings default to NGN-only card/transfer/ussd on the local storefront', () => {
+  // No secret key means /api/orders/:id/pay answers 503 and nothing can be paid.
+  assert.equal(paystackConfigured({}), false);
+  assert.equal(paystackConfigured({ PAYSTACK_SECRET_KEY: '   ' }), false);
+  assert.equal(paystackSecretKey({ PAYSTACK_SECRET_KEY: '  sk_test_x  ' }), 'sk_test_x');
+  assert.equal(paystackConfigured({ PAYSTACK_SECRET_KEY: 'sk_test_x' }), true);
+
+  // Only currencies the schema allows (NGN/USD) survive, and NGN is never lost.
+  assert.deepEqual(supportedCurrencies({}), ['NGN']);
+  assert.deepEqual(supportedCurrencies({ PAYSTACK_CURRENCIES: 'ngn, USD, EUR' }), ['NGN', 'USD']);
+  assert.deepEqual(supportedCurrencies({ PAYSTACK_CURRENCIES: 'USD,NGN,NGN' }), ['USD', 'NGN']);
+  assert.deepEqual(supportedCurrencies({ PAYSTACK_CURRENCIES: 'EUR' }), ['NGN']);
+
+  assert.deepEqual(paymentChannels({}), ['card', 'bank_transfer', 'ussd']);
+  assert.deepEqual(paymentChannels({ PAYSTACK_CHANNELS: 'Card, Bank_Transfer' }), ['card', 'bank_transfer']);
+  assert.deepEqual(paymentChannels({ PAYSTACK_CHANNELS: ' , ' }), ['card', 'bank_transfer', 'ussd']);
+
+  assert.equal(storefrontUrl({}), 'http://localhost:3000');
+  assert.equal(storefrontUrl({ NEXT_PUBLIC_APP_URL: 'https://shara.example/' }), 'https://shara.example');
+  // Bare /orders: Paystack appends ?trxref=…&reference=… when it redirects back,
+  // so the callback URL must not carry a reference of its own.
+  assert.equal(paymentCallbackUrl({}), 'http://localhost:3000/orders');
+  assert.equal(
+    paymentCallbackUrl({ NEXT_PUBLIC_APP_URL: 'https://shara.example/' }),
+    'https://shara.example/orders'
+  );
+});
+
+test('normalizeDatabaseUrl strips TLS params so the pinned CA is what verifies the server', () => {
+  // The pooler URL loses its sslmode: getPool() attaches the pinned Supabase
+  // root CA explicitly, and pg lets a connection string override an explicit ssl
+  // option - so an sslmode left in the URL would discard the pinned root. (With
+  // pg 8.23 sslmode=require is verified against Node's trust store and fails:
+  // Supabase's chain roots at its own self-signed CA.)
+  assert.equal(
+    normalizeDatabaseUrl(
+      'postgresql://app_api.ref:pw@aws-1-us-east-2.pooler.supabase.com:5432/postgres?sslmode=require'
+    ),
+    'postgresql://app_api.ref:pw@aws-1-us-east-2.pooler.supabase.com:5432/postgres'
+  );
+  assert.equal(
+    normalizeDatabaseUrl(
+      'postgresql://u:p@h:5432/db?pool_mode=session&sslmode=verify-full&sslrootcert=/tmp/ca.pem'
+    ),
+    'postgresql://u:p@h:5432/db?pool_mode=session'
+  );
+  // An explicit sslmode=disable is honoured (local, non-TLS database).
+  assert.equal(
+    normalizeDatabaseUrl('postgresql://u:p@h:5432/db?sslmode=disable'),
+    'postgresql://u:p@h:5432/db?sslmode=disable'
+  );
+  assert.equal(normalizeDatabaseUrl(''), null);
+  assert.equal(normalizeDatabaseUrl(undefined), null);
+  assert.equal(normalizeDatabaseUrl('not a url'), null);
+  assert.equal(normalizeDatabaseUrl('mysql://u:p@h:5432/db'), null);
+
+  assert.equal(databaseConfigured({}), false);
+  assert.equal(databaseConfigured({ DATABASE_URL: '  ' }), false);
+  assert.equal(databaseConfigured({ DATABASE_URL: 'postgresql://u:p@h:5432/db' }), true);
+  assert.equal(databaseConfigured({ DATABASE_URL: 'not a url' }), false);
+  // The old settlement-only variable is not read any more.
+  assert.equal(databaseConfigured({ PAYMENTS_DATABASE_URL: 'postgresql://u:p@h:5432/db' }), false);
+});
+
+test('database TLS pins the Supabase root CA and always verifies the server', () => {
+  const ssl = databaseSsl({});
+  assert.equal(ssl.rejectUnauthorized, true);
+  assert.match(ssl.ca, /^-----BEGIN CERTIFICATE-----/);
+  assert.match(ssl.ca, /-----END CERTIFICATE-----$/);
+  // An operator-supplied PEM replaces the pinned root without a code change.
+  const override = databaseSsl({
+    DATABASE_CA: '  -----BEGIN CERTIFICATE-----X-----END CERTIFICATE-----  '
+  });
+  assert.equal(override.ca, '-----BEGIN CERTIFICATE-----X-----END CERTIFICATE-----');
+  assert.equal(override.rejectUnauthorized, true);
+});
+
+test('initializeTransaction posts the order amount and refuses non-https checkout urls', async () => {
+  const seen = [];
+  const fetchImpl = async (url, options) => {
+    seen.push({ url, options });
+    const body = JSON.parse(options.body);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        status: true,
+        data: {
+          authorization_url: 'https://checkout.paystack.com/abc123',
+          access_code: 'abc123',
+          reference: body.reference
+        }
+      })
+    };
+  };
+
+  const result = await initializeTransaction({
+    email: 'ada@example.com',
+    amountCents: 1250000,
+    currency: 'NGN',
+    reference: REFERENCE,
+    callbackUrl: 'https://shara.example/orders',
+    metadata: { order_id: ORDER_ID },
+    channels: ['card'],
+    secret: 'sk_test_x',
+    fetchImpl
+  });
+
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, 'https://api.paystack.co/transaction/initialize');
+  assert.equal(seen[0].options.method, 'POST');
+  assert.equal(seen[0].options.headers.Authorization, 'Bearer sk_test_x');
+  const sent = JSON.parse(seen[0].options.body);
+  assert.equal(sent.amount, 1250000);
+  assert.equal(sent.currency, 'NGN');
+  assert.equal(sent.reference, REFERENCE);
+  assert.equal(sent.callback_url, 'https://shara.example/orders');
+  assert.deepEqual(sent.metadata, { order_id: ORDER_ID });
+  assert.deepEqual(sent.channels, ['card']);
+  assert.equal(result.authorizationUrl, 'https://checkout.paystack.com/abc123');
+  assert.equal(result.accessCode, 'abc123');
+  assert.equal(result.reference, REFERENCE);
+
+  // A checkout url that is not https is a gateway error, never a redirect target.
+  await assert.rejects(
+    () =>
+      initializeTransaction({
+        email: 'ada@example.com',
+        amountCents: 1,
+        currency: 'NGN',
+        reference: REFERENCE,
+        callbackUrl: 'https://shara.example/orders',
+        secret: 'sk_test_x',
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: true, data: { authorization_url: 'http://paystack.example/abc' } })
+        })
+      }),
+    (error) => error.code === 'PAYSTACK_ERROR'
+  );
+
+  // A 4xx from Paystack surfaces its own message so the customer is told why.
+  await assert.rejects(
+    () =>
+      initializeTransaction({
+        email: 'ada@example.com',
+        amountCents: 1,
+        currency: 'NGN',
+        reference: REFERENCE,
+        callbackUrl: 'https://shara.example/orders',
+        secret: 'sk_test_x',
+        fetchImpl: async () => ({
+          ok: false,
+          status: 400,
+          json: async () => ({ status: false, message: 'Currency not supported by merchant' })
+        })
+      }),
+    /Currency not supported by merchant/
+  );
+});
+
+test('verifyTransaction separates an unknown reference from a gateway outage', async () => {
+  const fetchImpl = async (url) => {
+    assert.equal(url, `https://api.paystack.co/transaction/verify/${REFERENCE}`);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        status: true,
+        data: { reference: REFERENCE, status: 'success', amount: 1250000, currency: 'NGN' }
+      })
+    };
+  };
+  const verified = await verifyTransaction(REFERENCE, { secret: 'sk_test_x', fetchImpl });
+  assert.equal(verified.reference, REFERENCE);
+  assert.equal(verified.status, 'success');
+  assert.equal(verified.amountCents, 1250000);
+
+  // Paystack does not know the reference: unknown, not a failed payment.
+  assert.equal(
+    await verifyTransaction(REFERENCE, {
+      secret: 'sk_test_x',
+      fetchImpl: async () => ({
+        ok: false,
+        status: 404,
+        json: async () => ({ status: false, message: 'Transaction reference not found' })
+      })
+    }),
+    null
+  );
+
+  // A 5xx or an unreachable host is an outage: the caller must retry, not fail
+  // the order. Both carry PAYSTACK_ERROR so the API answers 502.
+  await assert.rejects(
+    () =>
+      verifyTransaction(REFERENCE, {
+        secret: 'sk_test_x',
+        fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({ status: false }) })
+      }),
+    (error) => error.code === 'PAYSTACK_ERROR' && error.status === 503
+  );
+  await assert.rejects(
+    () =>
+      verifyTransaction(REFERENCE, {
+        secret: 'sk_test_x',
+        fetchImpl: async () => {
+          throw new Error('getaddrinfo ENOTFOUND api.paystack.co');
+        }
+      }),
+    (error) => error.code === 'PAYSTACK_ERROR' && error.status === 0
+  );
+});
+
+test('mismatchNote records what the gateway confirmed against the order total', () => {
+  const verified = { status: 'success', amountCents: 10, currency: 'NGN' };
+
+  // Settlement result from mark_order_paid(): it echoes the expected figures.
+  const fromSettlement = mismatchNote(
+    verified,
+    { status: 'amount_mismatch', expected_amount: 500000, expected_currency: 'NGN' },
+    'SB-1234abcd-0123456789abcdef01234567'
+  );
+  assert.match(fromSettlement, /Gateway confirmed NGN 0\.10/);
+  assert.match(fromSettlement, /but the order total is NGN 5000\.00/);
+  assert.match(fromSettlement, /the order was not marked paid/);
+  assert.match(fromSettlement, /SB-1234abcd-0123456789abcdef01234567/);
+
+  // Order-row figures built by the verify route.
+  assert.match(
+    mismatchNote(verified, { expected_amount: 25000, expected_currency: 'usd' }, 'SB-X'),
+    /but the order total is USD 250\.00/
+  );
+
+  // No order figures at hand (the webhook path): it still says what happened.
+  const blind = mismatchNote(verified, null, 'SB-X');
+  assert.match(blind, /Gateway confirmed NGN 0\.10 for SB-X/);
+  assert.match(blind, /does not match the order total/);
+
+  // A missing amount or currency never reads as "NaN" or crashes.
+  const vague = mismatchNote({ status: 'success' }, null, 'SB-X');
+  assert.match(vague, /Gateway confirmed unknown currency an unknown amount/);
+  assert.doesNotMatch(vague, /NaN|undefined|null/);
+  assert.ok(mismatchNote(verified, null, 'SB-' + 'x'.repeat(600)).length <= 500);
+});
+
+test('orderPaymentWindowMinutes defaults to two hours and never drops below one', () => {
+  assert.equal(orderPaymentWindowMinutes({}), 120);
+  assert.equal(orderPaymentWindowMinutes({ ORDER_PAYMENT_WINDOW_MINUTES: 'not-a-number' }), 120);
+  assert.equal(orderPaymentWindowMinutes({ ORDER_PAYMENT_WINDOW_MINUTES: '0' }), 120);
+  assert.equal(orderPaymentWindowMinutes({ ORDER_PAYMENT_WINDOW_MINUTES: '-30' }), 120);
+  // A shorter window than the sweep allows is clamped by the same floor.
+  assert.equal(orderPaymentWindowMinutes({ ORDER_PAYMENT_WINDOW_MINUTES: '5' }), 60);
+  assert.equal(orderPaymentWindowMinutes({ ORDER_PAYMENT_WINDOW_MINUTES: '180' }), 180);
+});
+
+// ---------------------------------------------------------------------------
+// Order money rules (order-rules.js) - the old SQL order_totals() /
+// order_delivery_fee() functions, now pure JavaScript in the service.
+// ---------------------------------------------------------------------------
+
+test('deliveryFee charges the per-currency flat fee until the free threshold is reached', () => {
+  const settings = {
+    ngn_delivery_fee: 2500,
+    ngn_free_delivery_threshold: 100000,
+    usd_delivery_fee: 9.99,
+    usd_free_delivery_threshold: 150
+  };
+  assert.equal(deliveryFee(50000, 'NGN', settings), 2500);
+  assert.equal(deliveryFee(99999.99, 'NGN', settings), 2500);
+  // Exactly at the threshold (>=) delivery is free.
+  assert.equal(deliveryFee(100000, 'NGN', settings), 0);
+  assert.equal(deliveryFee(149.99, 'USD', settings), 9.99);
+  assert.equal(deliveryFee(150, 'USD', settings), 0);
+  // A cleared (null) threshold disables free delivery for that currency.
+  assert.equal(deliveryFee(500000, 'NGN', { ...settings, ngn_free_delivery_threshold: null }), 2500);
+  // Blank/unknown currency quotes the Naira rule, like the SQL did.
+  assert.equal(deliveryFee(50000, '', settings), 2500);
+  assert.equal(deliveryFee(50000, undefined, settings), 2500);
+  // Numeric strings straight from a store_settings row work too.
+  assert.equal(
+    deliveryFee(50000, 'NGN', { ngn_delivery_fee: '2500.00', ngn_free_delivery_threshold: null }),
+    2500
+  );
+});
+
+test('orderTotals rounds to the cent and reports the free-delivery threshold', () => {
+  const settings = {
+    ngn_delivery_fee: 0,
+    ngn_free_delivery_threshold: null,
+    usd_delivery_fee: 9.99,
+    usd_free_delivery_threshold: 150
+  };
+  assert.deepEqual(orderTotals(120.5, 'USD', settings), {
+    subtotal: 120.5,
+    tax: 0,
+    delivery_fee: 9.99,
+    total: 130.49,
+    free_delivery_threshold: 150
+  });
+  assert.deepEqual(orderTotals(150, 'USD', settings), {
+    subtotal: 150,
+    tax: 0,
+    delivery_fee: 0,
+    total: 150,
+    free_delivery_threshold: 150
+  });
+  // Naira defaults: no fee, no threshold.
+  assert.deepEqual(orderTotals(42000, 'NGN', settings), {
+    subtotal: 42000,
+    tax: 0,
+    delivery_fee: 0,
+    total: 42000,
+    free_delivery_threshold: null
+  });
+  // Binary floating-point noise is cleaned up (19.99 + 0.1 is 20.09).
+  assert.equal(orderTotals(19.99, 'NGN', { ngn_delivery_fee: 0.1 }).total, 20.09);
+  // A missing subtotal or settings row never produces NaN.
+  assert.deepEqual(orderTotals(null, 'NGN', null), {
+    subtotal: 0,
+    tax: 0,
+    delivery_fee: 0,
+    total: 0,
+    free_delivery_threshold: null
+  });
+});
+
+test('roundMoney and the currency helpers normalise to cents and known codes', () => {
+  assert.equal(roundMoney(19.99 + 0.1), 20.09);
+  assert.equal(roundMoney('12500.5'), 12500.5);
+  assert.equal(roundMoney(NaN), 0);
+  assert.equal(normalizeOrderCurrency('usd'), 'USD');
+  assert.equal(normalizeOrderCurrency(' EUR '), 'NGN');
+  assert.equal(normalizeOrderCurrency(undefined, 'USD'), 'USD');
+  assert.equal(currencyLabel('NGN'), 'Nigerian Naira (NGN)');
+  assert.equal(currencyLabel('USD'), 'US Dollar (USD)');
+});
+
+// ---------------------------------------------------------------------------
+// Profile bootstrap (accounts.js) - the old handle_new_user() trigger.
+// ---------------------------------------------------------------------------
+
+test('profileNamesFromUser derives the same names the signup trigger did', () => {
+  // Explicit metadata wins.
+  assert.deepEqual(
+    profileNamesFromUser({
+      email: 'ada@example.com',
+      user_metadata: { first_name: ' Ada ', last_name: ' Lovelace ' }
+    }),
+    { first_name: 'Ada', last_name: 'Lovelace' }
+  );
+  // Otherwise full_name is split on the first space.
+  assert.deepEqual(
+    profileNamesFromUser({ email: 'x@example.com', user_metadata: { full_name: 'Grace Hopper' } }),
+    { first_name: 'Grace', last_name: 'Hopper' }
+  );
+  // Then the local part of the email, then the literal 'customer'.
+  assert.deepEqual(profileNamesFromUser({ email: 'kemi@example.com', user_metadata: {} }), {
+    first_name: 'kemi',
+    last_name: ''
+  });
+  assert.deepEqual(profileNamesFromUser({ email: null, user_metadata: {} }), {
+    first_name: 'customer',
+    last_name: ''
+  });
+  assert.deepEqual(profileNamesFromUser(null), { first_name: 'customer', last_name: '' });
+});
+
+test('cronRequestAuthorized accepts only the configured CRON_SECRET', () => {
+  const env = { CRON_SECRET: 'cron-secret-value' };
+  const call = (authorization) =>
+    cronRequestAuthorized({ headers: authorization === undefined ? {} : { authorization } }, env);
+
+  assert.deepEqual(call('Bearer cron-secret-value'), { ok: true });
+  // The scheme is case-insensitive and surrounding whitespace is ignored; the
+  // secret itself is compared exactly.
+  assert.deepEqual(call('bearer   cron-secret-value  '), { ok: true });
+  assert.deepEqual(call('Bearer cron-secret-value '), { ok: true });
+  // A secret with a trailing newline (a common copy/paste accident) is trimmed
+  // on the server side too, so the header still matches.
+  assert.deepEqual(
+    cronRequestAuthorized(
+      { headers: { authorization: 'Bearer cron-secret-value' } },
+      { CRON_SECRET: ' cron-secret-value\n' }
+    ),
+    { ok: true }
+  );
+
+  // Wrong secret - shorter, same length, or a different prefix all fail alike.
+  assert.deepEqual(call('Bearer cron-secret-valu'), { ok: false, code: 'CRON_UNAUTHORIZED' });
+  assert.deepEqual(call('Bearer cron-secret-valuf'), { ok: false, code: 'CRON_UNAUTHORIZED' });
+  assert.deepEqual(call('Bearer not-the-secret!'), { ok: false, code: 'CRON_UNAUTHORIZED' });
+  // Missing, blank, or non-Bearer headers are refused the same way.
+  assert.deepEqual(call(undefined), { ok: false, code: 'CRON_UNAUTHORIZED' });
+  assert.deepEqual(call(''), { ok: false, code: 'CRON_UNAUTHORIZED' });
+  assert.deepEqual(call('Bearer'), { ok: false, code: 'CRON_UNAUTHORIZED' });
+  assert.deepEqual(call('Basic cron-secret-value'), { ok: false, code: 'CRON_UNAUTHORIZED' });
+  assert.deepEqual(call('cron-secret-value'), { ok: false, code: 'CRON_UNAUTHORIZED' });
+
+  // No CRON_SECRET on the deployment: nothing can match, and the code says so.
+  assert.deepEqual(
+    cronRequestAuthorized({ headers: { authorization: 'Bearer anything' } }, {}),
+    { ok: false, code: 'CRON_NOT_CONFIGURED' }
+  );
+  assert.deepEqual(
+    cronRequestAuthorized({ headers: { authorization: 'Bearer  ' } }, { CRON_SECRET: '   ' }),
+    { ok: false, code: 'CRON_NOT_CONFIGURED' }
+  );
+});
+
+// The 401 paths never reach the database, so they can be exercised for real
+// without a connection: they prove the route exists and is guarded.
+test('GET /api/cron/expire-orders refuses callers without the cron secret', async () => {
+  const saved = process.env.CRON_SECRET;
+  const server = app.listen(0);
+  await new Promise((resolve) => server.once('listening', resolve));
+  const { port } = server.address();
+  const call = (headers) =>
+    fetch(`http://127.0.0.1:${port}/api/cron/expire-orders`, { headers: headers || {} });
+
+  try {
+    delete process.env.CRON_SECRET;
+    const unconfigured = await call({ authorization: 'Bearer guess' });
+    assert.equal(unconfigured.status, 401);
+    assert.equal((await unconfigured.json()).code, 'CRON_NOT_CONFIGURED');
+
+    process.env.CRON_SECRET = 'test-cron-secret';
+    const anonymous = await call();
+    assert.equal(anonymous.status, 401);
+    assert.equal((await anonymous.json()).code, 'CRON_UNAUTHORIZED');
+
+    const wrong = await call({ authorization: 'Bearer test-cron-secre' });
+    assert.equal(wrong.status, 401);
+    const body = await wrong.json();
+    assert.equal(body.code, 'CRON_UNAUTHORIZED');
+    assert.equal(body.error, 'A valid cron secret is required.');
+  } finally {
+    if (saved === undefined) delete process.env.CRON_SECRET;
+    else process.env.CRON_SECRET = saved;
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    server.close();
+  }
 });

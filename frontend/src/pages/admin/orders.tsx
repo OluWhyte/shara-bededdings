@@ -5,7 +5,7 @@ import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import EmptyState from '@/components/ui/EmptyState';
 import { Select } from '@/components/ui/Field';
-import { formatPrice, toNumber, type Order } from '@/lib/api';
+import { formatPrice, latestPaymentReference, toNumber, type Order } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { describeError, type FriendlyError } from '@/lib/errors';
 
@@ -140,6 +140,32 @@ export default function AdminOrdersPage() {
 
               {order.notes && (
                 <p className="mt-2 break-words text-sm text-subtle">Notes: {order.notes}</p>
+              )}
+
+              {(order.paid_at || order.payment_channel || latestPaymentReference(order)) && (
+                <div className="mt-2 space-y-0.5 text-xs text-faint">
+                  {order.paid_at && (
+                    <p>
+                      Paid{' '}
+                      {new Date(order.paid_at).toLocaleString(undefined, {
+                        year: 'numeric',
+                        month: 'short',
+                        day: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit'
+                      })}
+                      {order.payment_channel ? ` · ${order.payment_channel.replace(/_/g, ' ')}` : ''}
+                    </p>
+                  )}
+                  {latestPaymentReference(order) && (
+                    <p className="break-all">
+                      Payment reference: {latestPaymentReference(order)}
+                    </p>
+                  )}
+                  {order.payment_gateway_response && (
+                    <p className="break-words">Gateway response: {order.payment_gateway_response}</p>
+                  )}
+                </div>
               )}
 
               <div className="mt-4 flex flex-wrap items-end gap-3">

@@ -1,17 +1,34 @@
 require('dotenv').config();
+const crypto = require('node:crypto');
 const express = require('express');
 const bodyParser = require('body-parser');
 const cors = require('cors');
 const multer = require('multer');
 const { createClient } = require('@supabase/supabase-js');
+// Online payment (Paystack hosted checkout): pure helpers + the two Paystack
+// calls. The database half of the flow lives in payment-ops.js.
+const payments = require('./payments');
+// Service layer. The API owns every operation: each one is a function in these
+// modules that runs inside one Postgres transaction (see db.js).
+const db = require('./db');
+const rules = require('./order-rules');
+const orders = require('./orders');
+const paymentOps = require('./payment-ops');
+const accounts = require('./accounts');
+const catalog = require('./catalog');
+const cart = require('./cart');
+const reviewOps = require('./reviews');
+const { DEFAULT_DELIVERY_SETTINGS, DELIVERY_SETTINGS_FIELDS, withDeliverySettings } = rules;
 
 const app = express();
 const PORT = process.env.PORT || 3001;
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
-// Publishable key only. It identifies the project and grants nothing beyond
-// what RLS allows the `anon` role - which is public catalogue reads only.
-// No service_role key is used anywhere in this file, so no query can bypass RLS.
+// Publishable key only. It is used for two things that are not the database:
+// verifying access tokens against Supabase Auth and uploading images to
+// Supabase Storage (which checks the caller's own JWT via the storage policies).
+// Data access goes through db.js and its DATABASE_URL connection instead.
+// No service_role key is used anywhere in this file.
 const SUPABASE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY;
 
 if (!SUPABASE_URL || !SUPABASE_KEY) {
@@ -25,14 +42,14 @@ const CLIENT_OPTIONS = {
   auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
 };
 
-// Anonymous client: runs every query as the `anon` Postgres role. Only the
-// "to anon" RLS policies apply, so it can read the catalogue and nothing else.
-// Also used to validate access tokens against Supabase Auth.
+// Anonymous Supabase client: used to validate access tokens against Supabase
+// Auth. It is not used for data queries.
 const anonClient = createClient(SUPABASE_URL, SUPABASE_KEY, CLIENT_OPTIONS);
 
-// Client scoped to one caller. PostgREST receives that user's own JWT, so
-// auth.uid() and public.is_admin() evaluate for that user and RLS decides
-// every row. The API never gains privileges the caller does not have.
+// Storage-only client scoped to one caller: Supabase Storage checks the caller's
+// own JWT (the storage policies require is_admin() for writes), so image uploads
+// and deletes keep working without a service_role key. Data access no longer
+// goes through this client - see db.js.
 function clientFor(token) {
   return createClient(SUPABASE_URL, SUPABASE_KEY, {
     ...CLIENT_OPTIONS,
@@ -57,23 +74,6 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 function isUuid(value) {
   return typeof value === 'string' && UUID_RE.test(value);
-}
-
-// Builds a safe PostgREST `ilike` value from free text. The term is
-// interpolated between two filters inside an `or=(...)` expression, where a raw
-// comma, parenthesis, quote or percent sign would either break the filter
-// (HTTP 500) or change its meaning. Those characters are stripped and the
-// result is double-quoted, which PostgREST accepts for values containing
-// operator punctuation.
-function ilikeValue(term) {
-  if (term === undefined || term === null) return null;
-  const cleaned = String(term)
-    .slice(0, 100)
-    .replace(/[%_\\",():*]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned) return null;
-  return `"%${cleaned}%"`;
 }
 
 // Default delivery address saved on profiles.address. Kept in the same shape as
@@ -147,12 +147,12 @@ function parseProfilePayload(body) {
   return { updates };
 }
 
-// Supabase/PostgREST wording for "Postgres is unreachable or the project is
-// paused", plus the transport failure supabase-js reports (status 0) when the
-// fetch itself fails. Supabase Auth fails the same way ("Database error
-// querying schema") because it needs Postgres too.
+// Wording for "Postgres is unreachable" from either of the two clients that can
+// still touch it: the pg connection pool (ECONNREFUSED, pool timeout, dropped
+// connection) and Supabase Auth (status 0 transport failure, "Database error
+// querying schema"), which needs Postgres too.
 const DB_UNAVAILABLE_PATTERN =
-  /not reachable|unreachable|fetch failed|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|PGRST00[0-3]|database error (querying|finding|deleting)|project is paused|has been paused|paused for inactivity|too many clients|timeout (expired|acquiring)/i;
+  /not reachable|unreachable|fetch failed|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|PGRST00[0-3]|database error (querying|finding|deleting)|project is paused|has been paused|paused for inactivity|too many clients|timeout (expired|acquiring)|timeout exceeded when trying to connect|Connection terminated|connection error|server closed the connection|remaining connection slots|the database system is (starting up|shutting down)|password authentication failed/i;
 
 function isDatabaseUnavailable(error) {
   if (!error) return false;
@@ -174,12 +174,13 @@ function databaseUnavailable(res) {
 }
 
 // Sends a safe error response. The real error is logged server-side; the client
-// gets a stable message instead of raw Postgres/PostgREST text (which can leak
-// table names, constraint names and SQL fragments). Error code 'P0001' is what
-// the SQL functions raise on purpose, so its message is user-facing and passed
-// through as-is. '42501' is Postgres insufficient_privilege - the admin SQL
-// helpers raise it for non-admins. Responses that the client needs to tell
-// apart carry a `code` next to the message; `error` stays the human wording.
+// gets a stable message instead of raw Postgres text (which can leak table
+// names, constraint names and SQL fragments). Errors the service layer raises on
+// purpose (`db.appError(status, message, code)`) carry their HTTP status and are
+// passed through as-is. Postgres error codes are mapped the same way as before:
+// '23505' unique violation, '23503' missing reference, '22P02' bad input,
+// '42501' insufficient privilege. Responses that the client needs to tell apart
+// carry a `code` next to the message; `error` stays the human wording.
 function fail(res, error, fallback = 'Something went wrong. Please try again.') {
   const code = error && error.code;
   console.error(
@@ -188,10 +189,13 @@ function fail(res, error, fallback = 'Something went wrong. Please try again.') 
     code ? `(code ${code})` : ''
   );
   if (res.headersSent) return;
-  if (isDatabaseUnavailable(error)) return databaseUnavailable(res);
-  if (code === 'P0001') {
-    return res.status(409).json({ error: error.message });
+  if (error && error.expose && typeof error.status === 'number') {
+    const body = { error: error.message };
+    if (code) body.code = code;
+    return res.status(error.status).json(body);
   }
+  if (code === 'DATABASE_NOT_CONFIGURED') return databaseUnavailable(res);
+  if (isDatabaseUnavailable(error)) return databaseUnavailable(res);
   if (code === '42501') {
     return res.status(403).json({ error: 'Administrator privileges required' });
   }
@@ -208,6 +212,80 @@ function fail(res, error, fallback = 'Something went wrong. Please try again.') 
 }
 
 app.use(cors());
+
+// ---------------------------------------------------------------------------
+// Paystack webhook
+// ---------------------------------------------------------------------------
+// Registered BEFORE bodyParser.json() on purpose: the HMAC-SHA512 signature
+// covers the exact bytes Paystack posted, so the body must arrive unparsed.
+// There is no auth token here - the signature is the authentication - and
+// nothing in the body is trusted: the reference is re-verified with Paystack
+// (GET /transaction/verify) and only then handed to paymentOps.settleOrderPaid()
+// / paymentOps.settleOrderFailed(), which re-check the amount against
+// orders.total themselves. A replayed webhook therefore cannot settle an order
+// twice (settlement is idempotent) and a forged one cannot settle anything.
+app.post(
+  '/api/payments/webhook',
+  express.raw({ type: () => true, limit: '100kb' }),
+  async (req, res) => {
+    try {
+      const secret = payments.paystackSecretKey();
+      if (!secret || !db.databaseConfigured()) {
+        // 200 on purpose: missing env vars are our problem, not something
+        // Paystack should keep retrying.
+        console.error('Paystack webhook received but payment env is not configured.');
+        return res.json({ received: true, ignored: 'not_configured' });
+      }
+
+      const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (!payments.signatureIsValid(rawBody, req.headers['x-paystack-signature'], secret)) {
+        return res.status(401).json({ error: 'Invalid webhook signature' });
+      }
+
+      let payload = null;
+      try {
+        payload = JSON.parse(rawBody.toString('utf8'));
+      } catch (error) {
+        payload = null;
+      }
+      const event = payments.parseWebhookEvent(payload);
+      if (!event) {
+        return res.status(400).json({ error: 'Unrecognised webhook payload' });
+      }
+
+      if (
+        !['charge.success', 'charge.failed'].includes(event.event) ||
+        !payments.paymentReferenceIsValid(event.reference)
+      ) {
+        // Transfers, subscriptions and anything else are not ours to act on.
+        return res.json({ received: true, ignored: event.event });
+      }
+
+      // Never settle from the body: ask Paystack what actually happened.
+      const verified = await payments.verifyTransaction(event.reference, { secret });
+      const outcome = await settlePayment(verified, null, event.reference);
+      const settled = outcome.settlement ? outcome.settlement.status : null;
+      console.log(
+        `Paystack webhook ${event.event} ${event.reference}: ${outcome.outcome}` +
+          (settled ? ` (${settled})` : '')
+      );
+      if (outcome.outcome === 'mismatch') {
+        // The payment was real but does not equal the order total: it is
+        // recorded on the order (see settlePayment) and stays unsettled.
+        console.error('Paystack webhook amount/currency mismatch', {
+          reference: event.reference,
+          rejected: outcome.rejected || null
+        });
+      }
+      res.json({ received: true });
+    } catch (error) {
+      // 5xx so Paystack retries; every settlement call is idempotent.
+      console.error('Paystack webhook failed:', error && error.message);
+      res.status(500).json({ error: 'Webhook processing failed' });
+    }
+  }
+);
+
 app.use(bodyParser.json());
 app.use(bodyParser.urlencoded({ extended: true }));
 
@@ -251,8 +329,21 @@ async function resolveCaller(req) {
   return { caller: { token, user: data.user }, invalid: false, unavailable: false };
 }
 
-// Public endpoints: works with or without a token. A logged-in admin gets a
-// client that can also see inactive products; everyone else is plain anon.
+// The identity every service-layer operation runs as: the verified Supabase user
+// (id, email, admin flag from the signed app_metadata claim) plus the token
+// metadata used for display names. Null when nobody is signed in.
+function actorFor(req) {
+  const user = (req.caller && req.caller.user) || null;
+  if (!user) return null;
+  return {
+    id: user.id,
+    email: user.email || null,
+    isAdmin: ((user.app_metadata || {}).role === 'admin'),
+    metadata: user.user_metadata || {}
+  };
+}
+
+// Public endpoints: work with or without a token.
 async function optionalAuth(req, res, next) {
   try {
     const { caller, invalid, unavailable } = await resolveCaller(req);
@@ -261,11 +352,27 @@ async function optionalAuth(req, res, next) {
       return res.status(401).json({ error: 'Invalid or expired access token' });
     }
     req.caller = caller;
-    req.db = caller ? clientFor(caller.token) : anonClient;
+    req.storage = caller ? clientFor(caller.token) : anonClient;
     next();
   } catch (error) {
     next(error);
   }
+}
+
+// Every signed-in account has a profile row. Supabase Auth writes auth.users
+// directly during signup and there is no database trigger any more, so the row
+// is created on the user's first authenticated API call (insert ... on conflict
+// do nothing - a no-op for every existing account).
+async function attachCaller(req, res, caller) {
+  req.caller = caller;
+  req.storage = clientFor(caller.token);
+  try {
+    await accounts.ensureProfile(caller.user);
+  } catch (error) {
+    fail(res, error);
+    return false;
+  }
+  return true;
 }
 
 async function requireAuth(req, res, next) {
@@ -275,8 +382,7 @@ async function requireAuth(req, res, next) {
     if (!caller) {
       return res.status(401).json({ error: 'A valid access token is required' });
     }
-    req.caller = caller;
-    req.db = clientFor(caller.token);
+    if (!(await attachCaller(req, res, caller))) return;
     next();
   } catch (error) {
     next(error);
@@ -285,7 +391,8 @@ async function requireAuth(req, res, next) {
 
 // Admin gate. The role lives in app_metadata, which only Supabase Auth can
 // write, so a user cannot promote themselves. This is the API-level check
-// (clear 403s); RLS enforces the same rule at the database level.
+// (clear 403s); the RLS policies that still guard the public PostgREST surface
+// enforce the same rule at the database level.
 async function requireAdmin(req, res, next) {
   try {
     const { caller, unavailable } = await resolveCaller(req);
@@ -297,8 +404,7 @@ async function requireAdmin(req, res, next) {
     if (role !== 'admin') {
       return res.status(403).json({ error: 'Administrator privileges required' });
     }
-    req.caller = caller;
-    req.db = clientFor(caller.token);
+    if (!(await attachCaller(req, res, caller))) return;
     next();
   } catch (error) {
     next(error);
@@ -322,7 +428,11 @@ app.get('/', (req, res) => {
         'GET /api/products/:productId/reviews',
         'GET /api/size-guide',
         'GET /api/material-info',
-        'GET /api/landing-content'
+        'GET /api/landing-content',
+        'POST /api/payments/webhook'
+      ],
+      scheduled: [
+        'GET /api/cron/expire-orders'
       ],
       signedIn: [
         'GET /api/me',
@@ -335,6 +445,8 @@ app.get('/', (req, res) => {
         'POST /api/orders',
         'GET /api/orders',
         'GET /api/orders/:userId',
+        'POST /api/orders/:id/pay',
+        'POST /api/payments/verify',
         'GET /api/products/:productId/review-eligibility',
         'POST /api/reviews'
       ],
@@ -354,7 +466,7 @@ app.get('/', (req, res) => {
         'PUT /api/admin/landing-content'
       ]
     },
-    auth: 'Send "Authorization: Bearer <supabase access token>" for signedIn and admin routes.',
+    auth: 'Send "Authorization: Bearer <supabase access token>" for signedIn and admin routes; scheduled routes are called by Vercel Cron with "Authorization: Bearer <CRON_SECRET>".',
     docs: 'README.md'
   });
 });
@@ -372,12 +484,7 @@ app.get('/api/health', (req, res) => {
 // Categories
 app.get('/api/categories', optionalAuth, async (req, res) => {
   try {
-    const { data, error } = await req.db
-      .from('categories')
-      .select('*')
-      .order('sort_order');
-    if (error) throw error;
-    res.json(data || []);
+    res.json(await catalog.listCategories());
   } catch (error) {
     fail(res, error);
   }
@@ -410,18 +517,12 @@ function summarizeRatings(rows) {
 // Adds catalogue ratings without changing the stored product rows. One query
 // covers every product on the page, so the storefront never makes an N+1 burst
 // of review requests.
-async function attachProductRatings(db, products) {
+async function attachProductRatings(products) {
   const list = Array.isArray(products) ? products : [];
   const ids = list.map((product) => product && product.id).filter(Boolean);
   if (ids.length === 0) return list;
 
-  const { data, error } = await db
-    .from('reviews')
-    .select('product_id, rating')
-    .in('product_id', ids);
-  if (error) throw error;
-
-  const ratings = summarizeRatings(data);
+  const ratings = summarizeRatings(await catalog.productRatings(ids));
   return list.map((product) => {
     const rating = ratings[product.id];
     return {
@@ -460,10 +561,6 @@ const DEFAULT_CATALOG_PAGE_SIZE = 12;
 const MAX_CATALOG_PAGE_SIZE = 100;
 
 const SUPPORTED_CURRENCIES = ['NGN', 'USD'];
-const CURRENCY_LABELS = {
-  NGN: 'Nigerian Naira (NGN)',
-  USD: 'US Dollar (USD)'
-};
 const DEFAULT_CURRENCY = 'NGN';
 
 function normalizeCurrency(value, fallback = DEFAULT_CURRENCY) {
@@ -473,11 +570,6 @@ function normalizeCurrency(value, fallback = DEFAULT_CURRENCY) {
 
 function productCurrency(product) {
   return normalizeCurrency(product && product.currency);
-}
-
-function currencyLabel(code) {
-  const normalized = normalizeCurrency(code);
-  return CURRENCY_LABELS[normalized] || normalized;
 }
 
 function queryParamValue(value) {
@@ -758,16 +850,11 @@ function queryProductCatalogue(products, query = {}) {
 // { items, total, page, page_size, total_pages, facets }.
 app.get('/api/products', optionalAuth, async (req, res) => {
   try {
-    const { data, error } = await req.db
-      .from('products')
-      .select('*, categories (name, slug), product_sections (section)')
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-
-    const result = queryProductCatalogue(withProductSections(data || []), req.query);
+    const rows = await catalog.listProductsForCatalogue();
+    const result = queryProductCatalogue(withProductSections(rows), req.query);
     res.json({
       ...result,
-      items: await attachProductRatings(req.db, result.items)
+      items: await attachProductRatings(result.items)
     });
   } catch (error) {
     fail(res, error);
@@ -777,15 +864,10 @@ app.get('/api/products', optionalAuth, async (req, res) => {
 // Product detail
 app.get('/api/products/:slug', optionalAuth, async (req, res) => {
   try {
-    const { data, error } = await req.db
-      .from('products')
-      .select('*, categories (name, slug), product_images (*), product_sections (section)')
-      .eq('slug', req.params.slug)
-      .maybeSingle();
-    if (error) throw error;
-    if (!data) return res.status(404).json({ error: 'Product not found' });
-    const [withSections] = withProductSections([data]);
-    const [product] = await attachProductRatings(req.db, [withSections]);
+    const row = await catalog.getProductBySlug(req.params.slug);
+    if (!row) return res.status(404).json({ error: 'Product not found' });
+    const [withSections] = withProductSections([row]);
+    const [product] = await attachProductRatings([withSections]);
     res.json(product);
   } catch (error) {
     fail(res, error);
@@ -795,13 +877,7 @@ app.get('/api/products/:slug', optionalAuth, async (req, res) => {
 // Size guide
 app.get('/api/size-guide', optionalAuth, async (req, res) => {
   try {
-    let query = req.db.from('size_guide').select('*');
-    if (req.query.category) {
-      query = query.eq('product_category', req.query.category);
-    }
-    const { data, error } = await query.order('created_at');
-    if (error) throw error;
-    res.json(data || []);
+    res.json(await catalog.listSizeGuide(req.query.category));
   } catch (error) {
     fail(res, error);
   }
@@ -810,13 +886,7 @@ app.get('/api/size-guide', optionalAuth, async (req, res) => {
 // Material info
 app.get('/api/material-info', optionalAuth, async (req, res) => {
   try {
-    let query = req.db.from('material_info').select('*');
-    if (req.query.material) {
-      query = query.eq('material_name', req.query.material);
-    }
-    const { data, error } = await query.order('created_at');
-    if (error) throw error;
-    res.json(data || []);
+    res.json(await catalog.listMaterialInfo(req.query.material));
   } catch (error) {
     fail(res, error);
   }
@@ -831,17 +901,12 @@ app.get('/api/material-info', optionalAuth, async (req, res) => {
 // Current profile
 app.get('/api/me', requireAuth, async (req, res) => {
   try {
-    const { data, error } = await req.db
-      .from('profiles')
-      .select('*')
-      .eq('id', req.caller.user.id)
-      .maybeSingle();
-    if (error) throw error;
+    const profile = await accounts.getProfile(req.caller.user.id);
     res.json({
       id: req.caller.user.id,
       email: req.caller.user.email,
       role: (req.caller.user.app_metadata || {}).role || 'customer',
-      profile: data || null
+      profile: profile || null
     });
   } catch (error) {
     fail(res, error);
@@ -856,136 +921,29 @@ app.put('/api/me', requireAuth, async (req, res) => {
       return res.status(400).json({ error: parseError });
     }
 
-    const { data, error } = await req.db
-      .from('profiles')
-      .update(updates)
-      .eq('id', req.caller.user.id)
-      .select()
-      .maybeSingle();
-    if (error) throw error;
-    res.json(data);
+    res.json(await accounts.updateProfile(req.caller.user.id, updates));
   } catch (error) {
     fail(res, error);
   }
 });
 
-// Cart - always the caller's own rows, no user_id parameter accepted.
-//
-// A cart that cannot be fulfilled should never exist: capping here means a
-// customer finds out about a shortage while shopping, not after they have paid.
-async function cartStockProblem(db, productId, requested) {
-  const { data, error } = await db
-    .from('products')
-    .select('name, stock_quantity, is_active')
-    .eq('id', productId)
-    .maybeSingle();
-  if (error) throw error;
-  if (!data) return { status: 404, error: 'Product not found' };
-  if (!data.is_active) {
-    return { status: 409, error: `${data.name} is no longer available` };
-  }
-  if (requested > data.stock_quantity) {
-    return {
-      status: 409,
-      error:
-        data.stock_quantity > 0
-          ? `Only ${data.stock_quantity} of ${data.name} left in stock`
-          : `${data.name} is out of stock`
-    };
-  }
-  return null;
-}
-
-// One cart, one currency. Adding a Dollar product to a Naira cart (or vice
-// versa) would make the subtotal meaningless, so the add is rejected with a
-// message the shopper can act on. create_order repeats the check in SQL because
-// an admin can change a product's currency while it is already in a cart.
-async function cartCurrencyProblem(db, userId, productId) {
-  const [{ data: product, error: productError }, { data: rows, error: rowsError }] =
-    await Promise.all([
-      db.from('products').select('name, currency').eq('id', productId).maybeSingle(),
-      db
-        .from('cart_items')
-        .select('product_id, products (name, currency)')
-        .eq('user_id', userId)
-    ]);
-  if (productError) throw productError;
-  if (rowsError) throw rowsError;
-  if (!product) return null;
-
-  const incoming = productCurrency(product);
-  const existingCurrencies = Array.from(
-    new Set(
-      (rows || [])
-        .map((row) => (row.products ? productCurrency(row.products) : null))
-        .filter(Boolean)
-    )
-  );
-  if (existingCurrencies.length === 0) return null;
-  if (existingCurrencies.length > 1) {
-    return {
-      status: 409,
-      error: 'Your cart has items in more than one currency. Remove items until all use the same currency.'
-    };
-  }
-  const existing = existingCurrencies[0];
-  if (existing === incoming) return null;
-  return {
-    status: 409,
-    error: `Your cart is in ${currencyLabel(existing)}. Remove those items before adding a ${currencyLabel(incoming)} product.`
-  };
-}
-
+// Cart - always the caller's own rows, no user_id parameter accepted. The
+// operations (stock checks, the one-currency rule, line updates) live in
+// cart.js; each one is a single transaction that locks the product row.
 app.get('/api/cart', requireAuth, async (req, res) => {
   try {
-    const { data, error } = await req.db
-      .from('cart_items')
-      .select('*, products (*)')
-      .eq('user_id', req.caller.user.id)
-      .order('created_at');
-    if (error) throw error;
-    res.json(data || []);
+    res.json(await cart.cartWithProducts(req.caller.user.id));
   } catch (error) {
     fail(res, error);
   }
 });
 
-// Quote for the cart: the subtotal of the caller's rows plus the database's own
-// delivery-fee/tax rules, so the checkout page shows exactly what create_order
-// will charge and no total is ever computed in the browser.
+// Quote for the cart: the subtotal of the caller's rows plus the store's own
+// delivery-fee/tax rules (order-rules.js), so the checkout page shows exactly
+// what POST /api/orders will charge and no total is computed in the browser.
 app.get('/api/cart/totals', requireAuth, async (req, res) => {
   try {
-    const { data: rows, error } = await req.db
-      .from('cart_items')
-      .select('quantity, products (price, currency)')
-      .eq('user_id', req.caller.user.id);
-    if (error) throw error;
-
-    const currencies = Array.from(
-      new Set(
-        (rows || [])
-          .map((row) => (row.products ? productCurrency(row.products) : null))
-          .filter(Boolean)
-      )
-    );
-    if (currencies.length > 1) {
-      return res.status(409).json({
-        error:
-          'Your cart has items in more than one currency. Remove items until all use the same currency before checking out.'
-      });
-    }
-    const currency = currencies[0] || DEFAULT_CURRENCY;
-
-    const subtotal = (rows || []).reduce((sum, row) => {
-      const price = Number(row.products && row.products.price);
-      return Number.isFinite(price) ? sum + price * row.quantity : sum;
-    }, 0);
-
-    const { data: totals, error: totalsError } = await req.db.rpc('order_totals', {
-      p_subtotal: subtotal,
-      p_currency: currency
-    });
-    if (totalsError) throw totalsError;
+    const { currency, totals } = await cart.cartTotals(req.caller.user.id);
     res.json({ ...totals, currency });
   } catch (error) {
     fail(res, error);
@@ -994,88 +952,8 @@ app.get('/api/cart/totals', requireAuth, async (req, res) => {
 
 app.post('/api/cart', requireAuth, async (req, res) => {
   try {
-    const { product_id, quantity, selected_options } = req.body || {};
-    if (!isUuid(product_id)) {
-      return res.status(400).json({ error: 'product_id must be a product UUID' });
-    }
-    const userId = req.caller.user.id;
-    const parsed = parseInt(quantity, 10);
-    const amount = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
-    const options =
-      selected_options && typeof selected_options === 'object' ? selected_options : null;
-
-    const currencyProblem = await cartCurrencyProblem(req.db, userId, product_id);
-    if (currencyProblem) {
-      return res.status(currencyProblem.status).json({ error: currencyProblem.error });
-    }
-
-    // Match on product AND user: two customers buying the same product must
-    // never share a cart row.
-    const { data: existing, error: lookupError } = await req.db
-      .from('cart_items')
-      .select('id, quantity')
-      .eq('product_id', product_id)
-      .eq('user_id', userId)
-      .maybeSingle();
-    if (lookupError) throw lookupError;
-
-    if (existing) {
-      const problem = await cartStockProblem(req.db, product_id, existing.quantity + amount);
-      if (problem) return res.status(problem.status).json({ error: problem.error });
-
-      const { data, error } = await req.db
-        .from('cart_items')
-        .update({ quantity: existing.quantity + amount })
-        .eq('id', existing.id)
-        .select()
-        .maybeSingle();
-      if (error) throw error;
-      return res.json(data);
-    }
-
-    const problem = await cartStockProblem(req.db, product_id, amount);
-    if (problem) return res.status(problem.status).json({ error: problem.error });
-
-    const { data, error } = await req.db
-      .from('cart_items')
-      .insert({
-        product_id,
-        quantity: amount,
-        selected_options: options,
-        user_id: userId
-      })
-      .select()
-      .maybeSingle();
-
-    // Two simultaneous adds for the same product: the unique index on
-    // (user_id, product_id) lets one insert win and rejects the other with
-    // 23505. Merge into the row that won instead of surfacing an error.
-    if (error && error.code === '23505') {
-      const { data: winner, error: winnerError } = await req.db
-        .from('cart_items')
-        .select('id, quantity')
-        .eq('product_id', product_id)
-        .eq('user_id', userId)
-        .maybeSingle();
-      if (winnerError) throw winnerError;
-      if (winner) {
-        const merged = winner.quantity + amount;
-        const raceProblem = await cartStockProblem(req.db, product_id, merged);
-        if (raceProblem) {
-          return res.status(raceProblem.status).json({ error: raceProblem.error });
-        }
-        const { data: mergedRow, error: mergeError } = await req.db
-          .from('cart_items')
-          .update({ quantity: merged })
-          .eq('id', winner.id)
-          .select()
-          .maybeSingle();
-        if (mergeError) throw mergeError;
-        return res.json(mergedRow);
-      }
-    }
-    if (error) throw error;
-    res.status(201).json(data);
+    const { created, item } = await cart.addToCart(req.caller.user.id, req.body || {});
+    res.status(created ? 201 : 200).json(item);
   } catch (error) {
     fail(res, error);
   }
@@ -1083,38 +961,17 @@ app.post('/api/cart', requireAuth, async (req, res) => {
 
 app.patch('/api/cart/:item_id', requireAuth, async (req, res) => {
   try {
-    if (!isUuid(req.params.item_id)) {
-      return res.status(404).json({ error: 'Cart item not found' });
-    }
-    const quantity = parseInt(req.body.quantity, 10);
-    if (!Number.isFinite(quantity) || quantity < 1) {
-      return res.status(400).json({ error: 'quantity must be a positive integer' });
-    }
-
     // The row is scoped to the caller, so another customer's item id is simply
     // "not found" rather than a permission error.
-    const { data: item, error: itemError } = await req.db
-      .from('cart_items')
-      .select('id, product_id')
-      .eq('id', req.params.item_id)
-      .eq('user_id', req.caller.user.id)
-      .maybeSingle();
-    if (itemError) throw itemError;
-    if (!item) return res.status(404).json({ error: 'Cart item not found' });
-
-    const problem = await cartStockProblem(req.db, item.product_id, quantity);
-    if (problem) return res.status(problem.status).json({ error: problem.error });
-
-    const { data, error } = await req.db
-      .from('cart_items')
-      .update({ quantity })
-      .eq('id', item.id)
-      .eq('user_id', req.caller.user.id)
-      .select()
-      .maybeSingle();
-    if (error) throw error;
-    if (!data) return res.status(404).json({ error: 'Cart item not found' });
-    res.json(data);
+    const result = await cart.updateCartItem(
+      req.caller.user.id,
+      req.params.item_id,
+      (req.body || {}).quantity
+    );
+    if (result.status === 'not_found') {
+      return res.status(404).json({ error: 'Cart item not found' });
+    }
+    res.json(result.item);
   } catch (error) {
     fail(res, error);
   }
@@ -1122,78 +979,564 @@ app.patch('/api/cart/:item_id', requireAuth, async (req, res) => {
 
 app.delete('/api/cart/:item_id', requireAuth, async (req, res) => {
   try {
-    if (!isUuid(req.params.item_id)) {
-      return res.status(404).json({ error: 'Cart item not found' });
-    }
-    const { error } = await req.db
-      .from('cart_items')
-      .delete()
-      .eq('id', req.params.item_id)
-      .eq('user_id', req.caller.user.id);
-    if (error) throw error;
+    await cart.removeCartItem(req.caller.user.id, req.params.item_id);
     res.json({ success: true });
   } catch (error) {
     fail(res, error);
   }
 });
 // Orders
-// Order creation happens inside public.create_order() (supabase/schema.sql):
-// one transaction that prices every line from the products table, locks and
-// checks stock, decrements it, writes the order and its items and clears the
-// cart. Tax and delivery fee come from the database's own rules, never from the
-// request body, and direct INSERT on orders/order_items is revoked.
+// Order creation is orders.createOrder() (orders.js): one transaction that
+// prices every line from the products table, locks and checks stock, decrements
+// it, writes the order and its items and clears the cart. Tax and delivery fee
+// come from the store's own rules (order-rules.js), never from the request body.
 app.post('/api/orders', requireAuth, async (req, res) => {
   try {
-    const { items, delivery_address, billing_address, email, phone, payment_method, notes } =
-      req.body || {};
+    // Put the stock of abandoned checkouts back on sale before this order's
+    // stock check runs (best-effort; see sweepExpiredOrders).
+    await sweepExpiredOrders();
 
-    if (!Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({ error: 'items must be a non-empty array' });
+    const order = await orders.createOrder(actorFor(req), req.body || {});
+    res.status(201).json({ success: true, order });
+  } catch (error) {
+    fail(res, error, 'The order could not be placed.');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Online payment (Paystack hosted checkout)
+// ---------------------------------------------------------------------------
+// The money path, in three steps:
+//   1. POST /api/orders/:id/pay - paymentOps.beginPayment() mints a reference
+//      and returns the amount, currency and email straight from the order row;
+//      Paystack's hosted checkout is then initialised for exactly that amount.
+//   2. The customer pays on Paystack's page and comes back to
+//      /orders?reference=..., or Paystack calls POST /api/payments/webhook.
+//   3. POST /api/payments/verify (or the webhook) asks Paystack what really
+//      happened, and only paymentOps.settleOrderPaid() can make the order
+//      'paid'. It re-checks the reference, the amount against orders.total x100
+//      and the currency inside one transaction. No service_role key is involved
+//      anywhere in this flow.
+
+// Errors raised by payments.js about the payment provider itself (unreachable,
+// refused) as opposed to errors about our own database.
+function isGatewayError(error) {
+  return Boolean(error) && error.code === 'PAYSTACK_ERROR';
+}
+
+function paymentGatewayFailed(res, error) {
+  console.error('Paystack error:', error && error.message, error && error.status);
+  return res.status(502).json({
+    error: 'The payment provider could not be reached. Please try again in a moment.',
+    code: 'PAYMENT_GATEWAY_ERROR'
+  });
+}
+
+// How long an unpaid order may hold its stock before expireUnpaidOrders()
+// cancels it (orders.js clamps this to at least 60 minutes). createOrder()
+// reserves stock before any money moves, so without a sweep an abandoned
+// checkout would keep its items out of the catalogue for ever.
+function orderPaymentWindowMinutes(env = process.env) {
+  const parsed = parseInt((env && env.ORDER_PAYMENT_WINDOW_MINUTES) || '', 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 120;
+  return Math.max(60, parsed);
+}
+
+// Best-effort sweep of abandoned checkouts, run when an order is created or a
+// payment is started (the scheduled sweep, if configured, calls the same
+// operation). A failure here never blocks checkout: the stock is simply
+// released on the next attempt.
+async function sweepExpiredOrders() {
+  try {
+    await orders.expireUnpaidOrders(orderPaymentWindowMinutes());
+  } catch (error) {
+    console.error('Could not expire unpaid orders:', error && error.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled sweep (Vercel Cron)
+// ---------------------------------------------------------------------------
+// GET /api/cron/expire-orders - the same orders.expireUnpaidOrders() the two
+// lazy call sites above run, but on a clock, so the stock an abandoned checkout
+// is holding comes back even when nobody is shopping (see `crons` in
+// vercel.json). Vercel sends `Authorization: Bearer <CRON_SECRET>` when that
+// variable exists on the project.
+//
+// There is no user token here: the shared secret is the whole authentication,
+// and the only thing the route can do is cancel overdue unpaid orders and
+// release their stock - the exact work a signed-in customer's own checkout
+// already triggers. Nothing in the request is read.
+
+// Constant-time compare, so a wrong secret cannot be narrowed down by timing.
+// timingSafeEqual throws on a length mismatch, and the length of a random
+// secret is not the part worth hiding.
+function safeSecretMatch(provided, expected) {
+  const left = Buffer.from(String(provided), 'utf8');
+  const right = Buffer.from(String(expected), 'utf8');
+  if (left.length !== right.length) return false;
+  return crypto.timingSafeEqual(left, right);
+}
+
+// { ok: true } or { ok: false, code }. The code says why a call was refused, for
+// whoever reads the log: CRON_NOT_CONFIGURED means this deployment has no
+// CRON_SECRET (so Vercel Cron sent no header), CRON_UNAUTHORIZED means the
+// secret did not match - somebody else called it.
+function cronRequestAuthorized(req, env = process.env) {
+  const secret = String((env && env.CRON_SECRET) || '').trim();
+  if (!secret) return { ok: false, code: 'CRON_NOT_CONFIGURED' };
+  const header = String((req && req.headers && req.headers.authorization) || '').trim();
+  const match = /^Bearer\s+(.+)$/i.exec(header);
+  if (!match) return { ok: false, code: 'CRON_UNAUTHORIZED' };
+  return safeSecretMatch(match[1].trim(), secret)
+    ? { ok: true }
+    : { ok: false, code: 'CRON_UNAUTHORIZED' };
+}
+
+app.get('/api/cron/expire-orders', async (req, res) => {
+  const auth = cronRequestAuthorized(req);
+  if (!auth.ok) {
+    if (auth.code === 'CRON_NOT_CONFIGURED') {
+      console.error('Cron sweep was called but CRON_SECRET is not set on this deployment.');
     }
+    return res.status(401).json({
+      error:
+        auth.code === 'CRON_NOT_CONFIGURED'
+          ? 'The cron sweep is not configured on this deployment.'
+          : 'A valid cron secret is required.',
+      code: auth.code
+    });
+  }
+
+  try {
+    const result = await orders.expireUnpaidOrders(orderPaymentWindowMinutes());
+    res.json({ success: true, ...result });
+  } catch (error) {
+    console.error('Scheduled order sweep failed:', error && error.message);
+    fail(res, error, 'Expired orders could not be released.');
+  }
+});
+
+// Turns a verified Paystack transaction into one settlement transaction
+// (payment-ops.js). The verify route passes the order row so a mismatch is
+// caught before the database is touched; the webhook passes no order and
+// settleOrderPaid() makes the same comparison against the order row itself.
+//
+// A gateway-confirmed payment whose amount or currency does not equal the order
+// total is never settled - and never silently dropped either:
+// settleOrderFailed() records what Paystack confirmed on the order (as a
+// 'failed' attempt with the mismatch as its gateway response, only while the
+// order is still unpaid) so the admin sees the money on the order and can
+// reconcile or refund it.
+async function settlePayment(verified, order, reference) {
+  const evaluation = payments.evaluatePayment(verified, order);
+
+  if (evaluation.outcome === 'paid') {
+    const settlement = await paymentOps.settleOrderPaid({
+      reference,
+      amountCents: verified.amountCents,
+      currency: verified.currency,
+      channel: verified.channel,
+      gatewayResponse: verified.gatewayResponse,
+      paidAt: verified.paidAt
+    });
     if (
-      !delivery_address ||
-      typeof delivery_address !== 'object' ||
-      Array.isArray(delivery_address)
+      settlement &&
+      (settlement.status === 'amount_mismatch' || settlement.status === 'currency_mismatch')
     ) {
-      return res.status(400).json({ error: 'delivery_address is required' });
+      const recorded = await paymentOps.settleOrderFailed({
+        reference,
+        status: settlement.status,
+        gatewayResponse: payments.mismatchNote(verified, settlement, reference)
+      });
+      return {
+        ...evaluation,
+        outcome: 'mismatch',
+        reason: 'The amount or currency received does not match this order.',
+        settlement: recorded,
+        rejected: settlement
+      };
+    }
+    return { ...evaluation, settlement };
+  }
+
+  if (evaluation.outcome === 'failed') {
+    const settlement = await paymentOps.settleOrderFailed({
+      reference,
+      status: verified ? verified.status : null,
+      gatewayResponse: verified ? verified.gatewayResponse : null
+    });
+    return { ...evaluation, settlement };
+  }
+
+  if (evaluation.outcome === 'mismatch') {
+    const expected = order
+      ? { expected_amount: payments.toMinorUnits(order.total), expected_currency: order.currency }
+      : null;
+    const settlement = await paymentOps.settleOrderFailed({
+      reference,
+      status: 'amount_mismatch',
+      gatewayResponse: payments.mismatchNote(verified, expected, reference)
+    });
+    return { ...evaluation, settlement };
+  }
+
+  // 'pending' never reaches the database.
+  return { ...evaluation, settlement: null };
+}
+
+// The only URL a checkout reference is ever recorded or handed back with:
+// Paystack's hosted checkout page (record_payment_checkout() enforces the same
+// pattern in SQL).
+const PAYSTACK_CHECKOUT_URL = /^https:\/\/checkout\.paystack\.com\/[A-Za-z0-9]+$/;
+
+// begin_payment() answers in_progress when the order already has a checkout
+// open (minted in the last 30 minutes). This asks Paystack what became of that
+// reference and decides what POST /api/orders/:id/pay should do:
+//   { retry: true }              the checkout died (abandoned/failed/reversed): it
+//                                is recorded as failed, so a fresh reference can
+//                                be minted
+//   { reply: { status, body } }  answer the request with this instead: already
+//                                paid in the other window, paid but not the order
+//                                total, still open (same Paystack page again) or
+//                                open with no page recorded (409 in progress).
+// That is what stops two tabs from ever being charged twice for one order.
+async function resolveOpenCheckout(open) {
+  const order = {
+    total: open.total,
+    currency: String(open.currency || 'NGN')
+      .trim()
+      .toUpperCase()
+  };
+  const verified = await payments.verifyTransaction(open.reference);
+  if (verified && verified.reference && verified.reference !== open.reference) {
+    throw new Error('Paystack returned a different reference than requested');
+  }
+
+  if (verified) {
+    const evaluation = payments.evaluatePayment(verified, order);
+
+    if (evaluation.outcome === 'failed') {
+      await settlePayment(verified, order, open.reference);
+      return { retry: true };
     }
 
-    const cleanItems = [];
-    for (const item of items) {
-      if (!item || !isUuid(item.product_id)) {
-        return res.status(400).json({ error: 'Every item needs a valid product_id' });
+    if (evaluation.outcome === 'paid' || evaluation.outcome === 'mismatch') {
+      // Settle so the order reflects the payment, then answer accordingly.
+      const outcome = await settlePayment(verified, order, open.reference);
+      const settled = outcome.settlement ? outcome.settlement.status : null;
+      if (outcome.outcome === 'paid' && (settled === 'paid' || settled === 'already_paid')) {
+        return {
+          reply: {
+            status: 409,
+            body: { error: 'This order has already been paid.', code: 'ORDER_ALREADY_PAID' }
+          }
+        };
       }
-      const quantity = parseInt(item.quantity, 10);
-      if (!Number.isFinite(quantity) || quantity < 1) {
-        return res.status(400).json({ error: 'Item quantities must be positive integers' });
+      if (outcome.outcome === 'paid' && settled === 'cancelled') {
+        return {
+          reply: {
+            status: 409,
+            body: { error: 'This order was cancelled and cannot be paid.', code: 'ORDER_CANCELLED' }
+          }
+        };
       }
-      cleanItems.push({
-        product_id: item.product_id,
-        quantity,
-        selected_options:
-          item.selected_options && typeof item.selected_options === 'object'
-            ? item.selected_options
-            : null
+      console.error('Payment confirmed by the gateway but not settled', {
+        reference: open.reference,
+        outcome: outcome.outcome,
+        settlement: outcome.settlement || outcome.rejected || null
+      });
+      return {
+        reply: {
+          status: 409,
+          body: {
+            error: `A payment for this order was received but could not be matched to its total. Please contact support and quote reference ${open.reference}.`,
+            code: 'PAYMENT_MISMATCH',
+            reference: open.reference
+          }
+        }
+      };
+    }
+    // Pending / ongoing: the shopper still has that checkout open.
+  }
+
+  if (typeof open.checkout_url === 'string' && PAYSTACK_CHECKOUT_URL.test(open.checkout_url)) {
+    // Still open: send the shopper back to the very same Paystack page.
+    return {
+      reply: {
+        status: 201,
+        body: {
+          success: true,
+          order_id: open.order_id,
+          reference: open.reference,
+          amount: open.total,
+          amount_cents: payments.toMinorUnits(open.total),
+          currency: order.currency,
+          authorization_url: open.checkout_url,
+          resumed: true
+        }
+      }
+    };
+  }
+
+  return {
+    reply: {
+      status: 409,
+      body: {
+        error:
+          'A payment for this order is already in progress. Finish it in the Paystack window you already opened, or try again in a few minutes.',
+        code: 'PAYMENT_IN_PROGRESS'
+      }
+    }
+  };
+}
+
+// Starts (or restarts) online payment for one of the caller's own orders. The
+// request body is ignored completely: begin_payment() mints the reference and
+// returns the total, currency and email from the order row, so the client never
+// supplies a price. Without PAYSTACK_SECRET_KEY this answers 503
+// PAYMENTS_NOT_CONFIGURED and no order can be paid until it is set.
+app.post('/api/orders/:id/pay', requireAuth, async (req, res) => {
+  try {
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ error: 'Order id must be a UUID' });
+    }
+    if (!payments.paystackConfigured()) {
+      return res.status(503).json({
+        error: 'Online payment is not available right now. Please try again shortly.',
+        code: 'PAYMENTS_NOT_CONFIGURED'
       });
     }
 
-    const text = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+    // Put the stock of abandoned checkouts back on sale first (best-effort; see
+    // sweepExpiredOrders). An order old enough to be swept is cancelled here and
+    // answered as cancelled below.
+    await sweepExpiredOrders();
 
-    const { data, error } = await req.db.rpc('create_order', {
-      p_items: cleanItems,
-      p_delivery_address: delivery_address,
-      p_billing_address:
-        billing_address && typeof billing_address === 'object' ? billing_address : null,
-      p_email: text(email),
-      p_phone: text(phone),
-      p_payment_method: text(payment_method),
-      p_notes: text(notes)
+    let started = await paymentOps.beginPayment(actorFor(req), req.params.id);
+
+    // One live checkout per order: while a checkout is open, ask Paystack what
+    // became of it instead of minting a second payable reference.
+    if (started && started.status === 'in_progress') {
+      if (!payments.paymentReferenceIsValid(started.reference)) {
+        throw new Error('begin_payment returned an unexpected result');
+      }
+      const resolved = await resolveOpenCheckout(started);
+      if (resolved.reply) {
+        return res.status(resolved.reply.status).json(resolved.reply.body);
+      }
+      // The open checkout is dead and now recorded as failed: mint a fresh one.
+      started = await paymentOps.beginPayment(actorFor(req), req.params.id);
+      if (started && started.status === 'in_progress') {
+        return res.status(409).json({
+          error:
+            'A payment for this order is already in progress. Please try again in a few minutes.',
+          code: 'PAYMENT_IN_PROGRESS'
+        });
+      }
+    }
+
+    const state = started && started.status;
+    if (state === 'not_found') {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+    if (state === 'already_paid') {
+      return res.status(409).json({
+        error: 'This order has already been paid.',
+        code: 'ORDER_ALREADY_PAID'
+      });
+    }
+    if (state === 'cancelled') {
+      return res.status(409).json({
+        error: 'This order was cancelled and cannot be paid.',
+        code: 'ORDER_CANCELLED'
+      });
+    }
+    if (state === 'refunded') {
+      return res.status(409).json({
+        error: 'This order has been refunded and cannot be paid again.',
+        code: 'ORDER_REFUNDED'
+      });
+    }
+    if (state !== 'ok' || !payments.paymentReferenceIsValid(started.reference)) {
+      throw new Error('begin_payment returned an unexpected result');
+    }
+
+    const currency = String(started.currency || 'NGN')
+      .trim()
+      .toUpperCase();
+    if (!payments.supportedCurrencies().includes(currency)) {
+      return res.status(409).json({
+        error: `Online payment is not available for ${currency} orders yet.`,
+        code: 'CURRENCY_NOT_SUPPORTED'
+      });
+    }
+    if (!started.email) {
+      return res.status(409).json({
+        error:
+          'This order has no email address for a payment receipt. Please add one to your account and try again.',
+        code: 'ORDER_EMAIL_MISSING'
+      });
+    }
+    // orders.total is decimal(10,2); Paystack charges in the subunit.
+    const amountCents = payments.toMinorUnits(started.total);
+    if (amountCents === null || amountCents !== Number(started.amount_cents)) {
+      throw new Error('The order total could not be converted to the gateway subunit');
+    }
+
+    const { authorizationUrl } = await payments.initializeTransaction({
+      email: started.email,
+      amountCents,
+      currency,
+      reference: started.reference,
+      // Bare /orders: Paystack appends ?trxref=…&reference=… on redirect.
+      callbackUrl: payments.paymentCallbackUrl(),
+      metadata: { order_id: started.order_id, reference: started.reference },
+      channels: payments.paymentChannels()
     });
-    if (error) throw error;
 
-    res.status(201).json({ success: true, order: data });
+    // Remember the checkout page so a second tab (or a returning shopper) is
+    // sent back to this same payment instead of starting a second one.
+    // Best-effort: the checkout already exists and must not fail over this.
+    if (PAYSTACK_CHECKOUT_URL.test(String(authorizationUrl || ''))) {
+      try {
+        const recorded = await paymentOps.recordPaymentCheckout(
+          actorFor(req),
+          started.order_id,
+          started.reference,
+          authorizationUrl
+        );
+        if (recorded && recorded.status !== 'ok') {
+          console.error('Could not store the checkout URL:', recorded.status);
+        }
+      } catch (recordError) {
+        console.error('Could not store the checkout URL:', recordError && recordError.message);
+      }
+    }
+
+    res.status(201).json({
+      success: true,
+      order_id: started.order_id,
+      reference: started.reference,
+      amount: started.total,
+      amount_cents: amountCents,
+      currency,
+      authorization_url: authorizationUrl
+    });
   } catch (error) {
-    fail(res, error, 'The order could not be placed.');
+    if (isGatewayError(error)) return paymentGatewayFailed(res, error);
+    fail(res, error, 'The payment could not be started.');
+  }
+});
+
+// Confirms a payment for one of the caller's own orders. The storefront calls
+// this when Paystack sends the customer back to /orders?reference=..., and the
+// webhook is the other way in; both verify with Paystack and then settle through
+// the restricted database role. Idempotent: calling it again on a paid order
+// just reports paid, and nothing here can make an order paid without a payment
+// whose amount and currency match the order exactly.
+app.post('/api/payments/verify', requireAuth, async (req, res) => {
+  try {
+    const { reference, order_id: orderId } = req.body || {};
+    if (!payments.paymentReferenceIsValid(reference)) {
+      return res.status(400).json({ error: 'reference is not a valid payment reference' });
+    }
+    if (orderId !== undefined && orderId !== null && !isUuid(orderId)) {
+      return res.status(400).json({ error: 'order_id must be a UUID' });
+    }
+    if (!payments.paystackConfigured() || !db.databaseConfigured()) {
+      return res.status(503).json({
+        error: 'Online payment is not available right now. Please try again shortly.',
+        code: 'PAYMENTS_NOT_CONFIGURED'
+      });
+    }
+
+    // Read the caller's own order (or any order, for an admin): the query is
+    // scoped to the caller, so it can never read somebody else's order.
+    const order = await orders.getOrderForVerify(actorFor(req), { orderId, reference });
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    if (!(order.payment_references || []).includes(reference)) {
+      return res.status(409).json({
+        error: 'That payment reference does not belong to this order.',
+        code: 'REFERENCE_MISMATCH'
+      });
+    }
+    if (order.status === 'cancelled') {
+      return res.status(409).json({
+        error: 'This order was cancelled and cannot be paid.',
+        code: 'ORDER_CANCELLED'
+      });
+    }
+    if (order.payment_status === 'paid') {
+      return res.json({
+        status: 'paid',
+        order_id: order.id,
+        total: order.total,
+        currency: order.currency,
+        paid_at: order.paid_at || null
+      });
+    }
+
+    const verified = await payments.verifyTransaction(reference);
+    if (!verified) {
+      return res.json({
+        status: 'pending',
+        order_id: order.id,
+        error: 'The payment provider has not confirmed this payment yet.'
+      });
+    }
+    if (verified.reference && verified.reference !== reference) {
+      throw new Error('Paystack answered for a different transaction reference');
+    }
+
+    const outcome = await settlePayment(verified, order, reference);
+
+    if (outcome.outcome === 'paid') {
+      const settlement = outcome.settlement || {};
+      if (settlement.status === 'paid' || settlement.status === 'already_paid') {
+        return res.json({
+          status: 'paid',
+          order_id: order.id,
+          total: order.total,
+          currency: order.currency,
+          paid_at: settlement.paid_at || order.paid_at || null
+        });
+      }
+      if (settlement.status === 'cancelled') {
+        return res.status(409).json({
+          status: 'failed',
+          error: 'This order was cancelled and cannot be paid.',
+          code: 'ORDER_CANCELLED'
+        });
+      }
+      if (settlement.status !== 'amount_mismatch' && settlement.status !== 'currency_mismatch') {
+        console.error('Unexpected settlement result:', settlement);
+      }
+      return res.status(409).json({
+        status: 'failed',
+        error: `The payment could not be matched to this order. Please contact us quoting reference ${reference}.`,
+        code: 'PAYMENT_MISMATCH'
+      });
+    }
+
+    if (outcome.outcome === 'mismatch') {
+      console.error('Payment amount/currency mismatch before settlement', { reference });
+      return res.status(409).json({
+        status: 'failed',
+        error: `The payment could not be matched to this order. Please contact us quoting reference ${reference}.`,
+        code: 'PAYMENT_MISMATCH'
+      });
+    }
+
+    // 'failed' or 'pending': nothing was settled and the order stays unpaid.
+    res.json({
+      status: outcome.outcome === 'failed' ? 'failed' : 'pending',
+      order_id: order.id,
+      error: outcome.reason
+    });
+  } catch (error) {
+    if (isGatewayError(error)) return paymentGatewayFailed(res, error);
+    fail(res, error, 'The payment could not be verified.');
   }
 });
 
@@ -1207,13 +1550,7 @@ app.get('/api/orders/:userId', requireAuth, async (req, res) => {
     if (req.params.userId !== req.caller.user.id && role !== 'admin') {
       return res.status(403).json({ error: 'You can only read your own orders' });
     }
-    const { data, error } = await req.db
-      .from('orders')
-      .select('*, order_items (*, products (*))')
-      .eq('user_id', req.params.userId)
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-    res.json(data || []);
+    res.json(await orders.listOrdersForUser(req.params.userId));
   } catch (error) {
     fail(res, error);
   }
@@ -1222,40 +1559,11 @@ app.get('/api/orders/:userId', requireAuth, async (req, res) => {
 // Own orders, no id needed
 app.get('/api/orders', requireAuth, async (req, res) => {
   try {
-    const { data, error } = await req.db
-      .from('orders')
-      .select('*, order_items (*, products (*))')
-      .eq('user_id', req.caller.user.id)
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-    res.json(data || []);
+    res.json(await orders.listOrdersForUser(req.caller.user.id));
   } catch (error) {
     fail(res, error);
   }
 });
-
-// Collapses the caller's orders for one product into the two states the product
-// page needs: may they review it now, or is a purchase still on its way? Only a
-// delivered order counts, matching the verified_purchase badge the database
-// trigger derives from delivered orders.
-function summarizeReviewEligibility(orders) {
-  const rows = Array.isArray(orders) ? orders.filter(Boolean) : [];
-  const delivered = rows.some((order) => order.status === 'delivered');
-  return { can_review: delivered, has_open_order: !delivered && rows.length > 0 };
-}
-
-// Orders that could make the caller eligible to review one product. Cancelled
-// orders never count, and RLS already limits the rows to the caller's own.
-async function reviewEligibilityFor(db, userId, productId) {
-  const { data, error } = await db
-    .from('orders')
-    .select('id, status, order_items!inner(product_id)')
-    .eq('user_id', userId)
-    .eq('order_items.product_id', productId)
-    .in('status', ['pending', 'processing', 'shipped', 'delivered']);
-  if (error) throw error;
-  return summarizeReviewEligibility(data);
-}
 
 // Whether the caller may review this product. The product page asks first so the
 // review form only appears for customers who received the item.
@@ -1264,89 +1572,29 @@ app.get('/api/products/:productId/review-eligibility', requireAuth, async (req, 
     if (!isUuid(req.params.productId)) {
       return res.status(400).json({ error: 'productId must be a UUID' });
     }
-    res.json(await reviewEligibilityFor(req.db, req.caller.user.id, req.params.productId));
+    res.json(await reviewOps.reviewEligibility(req.caller.user.id, req.params.productId));
   } catch (error) {
     fail(res, error);
   }
 });
 
-// Create a review as the caller
+// Create a review as the caller. Validates the body, gates on a delivered
+// order and derives reviewer_name + verified_purchase server-side
+// (reviews.createReview) - the values sent for them are ignored.
 app.post('/api/reviews', requireAuth, async (req, res) => {
   try {
-    const { product_id, rating, title, review_text } = req.body || {};
-    const parsedRating = parseInt(rating, 10);
-    if (!isUuid(product_id)) {
-      return res.status(400).json({ error: 'product_id must be a product UUID' });
-    }
-    if (!Number.isFinite(parsedRating) || parsedRating < 1 || parsedRating > 5) {
-      return res.status(400).json({ error: 'rating must be between 1 and 5' });
-    }
-    // review_text is NOT NULL in the database; validate here so a missing body
-    // is a 400 with a clear message instead of a 500 from Postgres.
-    const bodyText = typeof review_text === 'string' ? review_text.trim() : '';
-    if (!bodyText) {
-      return res.status(400).json({ error: 'review_text is required' });
-    }
-    if (bodyText.length > 2000) {
-      return res.status(400).json({ error: 'review_text must be 2000 characters or fewer' });
-    }
-    const cleanTitle =
-      typeof title === 'string' && title.trim() ? title.trim().slice(0, 150) : null;
-
-    // Reviews are purchase-gated: only a customer whose order for this product
-    // has been delivered may review it. The same rule drives the product page,
-    // which hides the review form until then.
-    const eligibility = await reviewEligibilityFor(req.db, req.caller.user.id, product_id);
-    if (!eligibility.can_review) {
-      return res.status(403).json({
-        error: 'You can review this product once an order for it has been delivered.'
-      });
-    }
-
-    // reviewer_name and verified_purchase are derived server-side: the name from
-    // the caller's token and the badge by the trg_reviews_server_fields trigger
-    // from their delivered orders. Neither is trusted from the request body.
-    // Never derive the public display name from the user's email address.
-    const metadata = req.caller.user.user_metadata || {};
-    const reviewerName =
-      [metadata.first_name, metadata.last_name].filter(Boolean).join(' ') ||
-      metadata.full_name ||
-      metadata.name ||
-      'Customer';
-
-    const { data, error } = await req.db
-      .from('reviews')
-      .insert({
-        product_id,
-        user_id: req.caller.user.id,
-        rating: parsedRating,
-        title: cleanTitle,
-        review_text: bodyText,
-        reviewer_name: String(reviewerName).slice(0, 120),
-        verified_purchase: false
-      })
-      .select()
-      .maybeSingle();
-    if (error) throw error;
-    res.status(201).json(data);
+    res.status(201).json(await reviewOps.createReview(actorFor(req), req.body || {}));
   } catch (error) {
     fail(res, error);
   }
 });
-
 
 app.get('/api/products/:productId/reviews', optionalAuth, async (req, res) => {
   try {
     if (!isUuid(req.params.productId)) {
       return res.status(400).json({ error: 'productId must be a UUID' });
     }
-    const { data, error } = await req.db
-      .from('reviews')
-      .select('id, product_id, rating, title, review_text, verified_purchase, reviewer_name, created_at')
-      .eq('product_id', req.params.productId)
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-    res.json(data || []);
+    res.json(await reviewOps.listReviews(req.params.productId));
   } catch (error) {
     fail(res, error);
   }
@@ -1519,40 +1767,11 @@ function withLandingDefaults(row) {
 // ---------------------------------------------------------------------------
 // Delivery settings (public read, admin write)
 // ---------------------------------------------------------------------------
-
-// Must match public.store_settings defaults in supabase/schema.sql.
-const DEFAULT_DELIVERY_SETTINGS = {
-  ngn_delivery_fee: 0,
-  ngn_free_delivery_threshold: null,
-  usd_delivery_fee: 9.99,
-  usd_free_delivery_threshold: 150
-};
-
-const DELIVERY_SETTINGS_FIELDS = [
-  'ngn_delivery_fee',
-  'ngn_free_delivery_threshold',
-  'usd_delivery_fee',
-  'usd_free_delivery_threshold'
-];
+// The defaults and the row normaliser live in order-rules.js next to the fee
+// rule itself, so the read, the cart quote and order pricing share one
+// definition (DEFAULT_DELIVERY_SETTINGS / withDeliverySettings imported above).
 
 const MAX_MONEY = 99999999.99;
-
-function withDeliverySettings(row) {
-  const result = { ...DEFAULT_DELIVERY_SETTINGS };
-  if (row && typeof row === 'object') {
-    for (const field of DELIVERY_SETTINGS_FIELDS) {
-      if (row[field] === undefined) continue;
-      if (row[field] === null) {
-        // A cleared threshold must stay null; it disables free delivery.
-        if (field.endsWith('_threshold')) result[field] = null;
-        continue;
-      }
-      const value = Number(row[field]);
-      if (Number.isFinite(value)) result[field] = value;
-    }
-  }
-  return result;
-}
 
 // Partial update. Fees must be zero or more; thresholds must be greater than
 // zero and can be cleared (null/empty) to disable free delivery.
@@ -1594,13 +1813,7 @@ function parseDeliverySettingsPayload(body) {
 // Public so the cart and checkout can show the current delivery fee.
 app.get('/api/delivery-settings', async (req, res) => {
   try {
-    const { data, error } = await anonClient
-      .from('store_settings')
-      .select('*')
-      .eq('id', 1)
-      .maybeSingle();
-    if (error) throw error;
-    res.json(withDeliverySettings(data));
+    res.json(withDeliverySettings(await catalog.getStoreSettings()));
   } catch (error) {
     fail(res, error);
   }
@@ -1608,13 +1821,7 @@ app.get('/api/delivery-settings', async (req, res) => {
 
 app.get('/api/admin/delivery-settings', requireAdmin, async (req, res) => {
   try {
-    const { data, error } = await req.db
-      .from('store_settings')
-      .select('*')
-      .eq('id', 1)
-      .maybeSingle();
-    if (error) throw error;
-    res.json(withDeliverySettings(data));
+    res.json(withDeliverySettings(await catalog.getStoreSettings()));
   } catch (error) {
     fail(res, error);
   }
@@ -1628,49 +1835,17 @@ app.put('/api/admin/delivery-settings', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'No supported fields supplied' });
     }
 
-    const { data: existing, error: existingError } = await req.db
-      .from('store_settings')
-      .select('id')
-      .eq('id', 1)
-      .maybeSingle();
-    if (existingError) throw existingError;
-
-    let saved;
-    if (existing) {
-      const { data, error } = await req.db
-        .from('store_settings')
-        .update(payload)
-        .eq('id', 1)
-        .select()
-        .maybeSingle();
-      if (error) throw error;
-      saved = data;
-    } else {
-      const { data, error } = await req.db
-        .from('store_settings')
-        .insert({ id: 1, ...payload })
-        .select()
-        .maybeSingle();
-      if (error) throw error;
-      saved = data;
-    }
-
-    res.json(withDeliverySettings(saved));
+    res.json(withDeliverySettings(await catalog.saveStoreSettings(payload)));
   } catch (error) {
     fail(res, error);
   }
 });
 
-// Public landing copy. Read as anon through RLS; no login needed.
+// Public landing copy. Read with the API's own database connection; no login
+// needed.
 app.get('/api/landing-content', async (req, res) => {
   try {
-    const { data, error } = await anonClient
-      .from('landing_page_content')
-      .select('*')
-      .eq('id', 1)
-      .maybeSingle();
-    if (error) throw error;
-    res.json(withLandingDefaults(data));
+    res.json(withLandingDefaults(await catalog.getLandingContent()));
   } catch (error) {
     fail(res, error);
   }
@@ -1686,19 +1861,13 @@ const LANDING_UPLOAD = upload.fields([
   { name: 'video_poster', maxCount: 1 }
 ]);
 
-async function uploadLandingImage(db, file, kind) {
-  return uploadToBucket(db, file, `landing-${kind}`);
+async function uploadLandingImage(storage, file, kind) {
+  return uploadToBucket(storage, file, `landing-${kind}`);
 }
 
 app.get('/api/admin/landing-content', requireAdmin, async (req, res) => {
   try {
-    const { data, error } = await req.db
-      .from('landing_page_content')
-      .select('*')
-      .eq('id', 1)
-      .maybeSingle();
-    if (error) throw error;
-    res.json(withLandingDefaults(data));
+    res.json(withLandingDefaults(await catalog.getLandingContent()));
   } catch (error) {
     fail(res, error);
   }
@@ -1718,40 +1887,28 @@ app.put('/api/admin/landing-content', requireAdmin, LANDING_UPLOAD, async (req, 
       ['banner_image', 'banner_image_url', 'banner'],
       ['video_poster', 'video_poster_url', 'video-poster']
     ];
+    const uploadedUrls = [];
     for (const [field, column, kind] of uploads) {
       const file = files[field] && files[field][0];
-      if (file) payload[column] = await uploadLandingImage(req.db, file, kind);
+      if (file) {
+        const url = await uploadLandingImage(req.storage, file, kind);
+        payload[column] = url;
+        uploadedUrls.push(url);
+      }
     }
 
     if (Object.keys(payload).length === 0) {
       return res.status(400).json({ error: 'No supported fields supplied' });
     }
 
-    const { data: existing, error: existingError } = await req.db
-      .from('landing_page_content')
-      .select('id')
-      .eq('id', 1)
-      .maybeSingle();
-    if (existingError) throw existingError;
-
+    // One upsert for the whole singleton row; if it fails the files uploaded
+    // above are removed again so a failed save leaves nothing behind.
     let saved;
-    if (existing) {
-      const { data, error } = await req.db
-        .from('landing_page_content')
-        .update(payload)
-        .eq('id', 1)
-        .select()
-        .maybeSingle();
-      if (error) throw error;
-      saved = data;
-    } else {
-      const { data, error } = await req.db
-        .from('landing_page_content')
-        .insert({ id: 1, ...payload })
-        .select()
-        .maybeSingle();
-      if (error) throw error;
-      saved = data;
+    try {
+      saved = await catalog.saveLandingContent(payload);
+    } catch (error) {
+      await removeUploadedObjects(req.storage, uploadedUrls);
+      throw error;
     }
 
     res.json(withLandingDefaults(saved));
@@ -2009,48 +2166,31 @@ function suppliedHomepageSections(body) {
   return { supplied: true, sections: parsed.sections };
 }
 
-// Replaces a product's curated homepage placements. An empty list clears every
-// placement; the mapping table has ON DELETE CASCADE for product deletion.
-async function syncProductSections(db, productId, sections) {
-  const { error: deleteError } = await db
-    .from('product_sections')
-    .delete()
-    .eq('product_id', productId);
-  if (deleteError) throw deleteError;
-
-  if (!sections || sections.length === 0) return;
-  const rows = sections.map((section, index) => ({
-    product_id: productId,
-    section,
-    sort_order: index
-  }));
-  const { error: insertError } = await db.from('product_sections').insert(rows);
-  if (insertError) throw insertError;
-}
-
 function sanitizeFileName(name) {
   return String(name).replace(/[^a-zA-Z0-9._-]/g, '-').slice(-80);
 }
 
 // Uploads with the admin's own JWT. Storage RLS checks is_admin(), so this
-// works without the service_role key that used to be required here.
-async function uploadToBucket(db, file, folder) {
+// works without the service_role key that used to be required here. Storage is
+// not the database and cannot join a transaction: the files are uploaded first
+// and removed again (removeUploadedObjects) if the database write then fails.
+async function uploadToBucket(storage, file, folder) {
   const base = String(folder || 'general')
     .toLowerCase()
     .replace(/[^a-z0-9-]/g, '-');
   const path = `${base}/${Date.now()}-${sanitizeFileName(file.originalname || 'image')}`;
 
-  const { data, error } = await db.storage
+  const { data, error } = await storage.storage
     .from('product-images')
     .upload(path, file.buffer, { contentType: file.mimetype, upsert: false });
   if (error) throw error;
 
-  const { data: urlData } = db.storage.from('product-images').getPublicUrl(data.path);
+  const { data: urlData } = storage.storage.from('product-images').getPublicUrl(data.path);
   return urlData.publicUrl;
 }
 
-function uploadProductImage(db, file, slug) {
-  return uploadToBucket(db, file, slug || 'product');
+function uploadProductImage(storage, file, slug) {
+  return uploadToBucket(storage, file, slug || 'product');
 }
 
 const MAX_GALLERY_IMAGES = 6;
@@ -2069,42 +2209,6 @@ function uploadedFiles(req) {
   };
 }
 
-// Appends gallery rows to product_images. sort_order continues from the highest
-// existing value so ordering stays stable as photos are added.
-async function addProductImages(db, productId, urls) {
-  if (!urls.length) return;
-  const { data: existing, error } = await db
-    .from('product_images')
-    .select('sort_order')
-    .eq('product_id', productId);
-  if (error) throw error;
-  const next =
-    (existing || []).reduce((max, row) => Math.max(max, row.sort_order ?? 0), -1) + 1;
-  const rows = urls.map((url, index) => ({
-    product_id: productId,
-    url,
-    sort_order: next + index,
-    is_primary: false
-  }));
-  const { error: insertError } = await db.from('product_images').insert(rows);
-  if (insertError) throw insertError;
-}
-
-// Mirrors the hero image into product_images so the gallery table always
-// contains the primary photo too.
-async function setPrimaryImage(db, productId, url) {
-  const { error: clearError } = await db
-    .from('product_images')
-    .delete()
-    .eq('product_id', productId)
-    .eq('is_primary', true);
-  if (clearError) throw clearError;
-  const { error } = await db
-    .from('product_images')
-    .insert({ product_id: productId, url, is_primary: true, sort_order: 0 });
-  if (error) throw error;
-}
-
 // Storage object path for a public URL from the product-images bucket, or null.
 function storagePathFromPublicUrl(url) {
   const marker = '/storage/v1/object/public/product-images/';
@@ -2119,29 +2223,34 @@ function storagePathFromPublicUrl(url) {
   }
 }
 
-// All products, including inactive ones. Only admin RLS returns those.
+// Removes Storage objects a request uploaded when the database write they
+// belonged to did not happen. Best effort: a leftover file is harmless, and a
+// failure here must not mask the real error.
+async function removeUploadedObjects(storage, urls) {
+  const paths = (urls || []).map(storagePathFromPublicUrl).filter(Boolean);
+  if (paths.length === 0) return;
+  try {
+    const { error } = await storage.storage.from('product-images').remove(paths);
+    if (error) console.error('Storage cleanup failed:', error.message);
+  } catch (error) {
+    console.error('Storage cleanup failed:', error && error.message);
+  }
+}
+
+// All products, including inactive ones, with an optional name/sku search.
 app.get('/api/admin/products', requireAdmin, async (req, res) => {
   try {
-    let query = req.db
-      .from('products')
-      .select('*, categories (name, slug), product_images (*), product_sections (section)');
-    if (req.query.search) {
-      const pattern = ilikeValue(req.query.search);
-      if (pattern) {
-        query = query.or(`name.ilike.${pattern},sku.ilike.${pattern}`);
-      }
-    }
-    const { data, error } = await query.order('created_at', { ascending: false });
-    if (error) throw error;
-    res.json(withProductSections(data || []));
+    res.json(withProductSections(await catalog.listProductsForAdmin({ search: req.query.search })));
   } catch (error) {
     fail(res, error);
   }
 });
 
 // Create a product, optionally with an image (`image`) and gallery photos
-// (`images`, up to six files). Both are stored in Supabase Storage and recorded
-// in product_images; `image` also becomes products.image_url.
+// (`images`, up to six files). The files go to Supabase Storage with the admin's
+// own JWT; the product row, its homepage placements and its gallery rows are
+// written together in one transaction (catalog.createProduct). If that write
+// fails, the uploaded files are removed again.
 app.post('/api/admin/products', requireAdmin, PRODUCT_UPLOAD, async (req, res) => {
   try {
     const { payload, error: parseError } = parseProductPayload(req.body || {});
@@ -2167,40 +2276,18 @@ app.post('/api/admin/products', requireAdmin, PRODUCT_UPLOAD, async (req, res) =
     });
     if (refError) return res.status(400).json({ error: refError });
 
-    // Insert first so a duplicate slug/sku fails before any file is uploaded.
-    const { data: created, error } = await req.db
-      .from('products')
-      .insert(payload)
-      .select()
-      .maybeSingle();
-    if (error) throw error;
+    const uploadedUrls = [];
+    const uploadFile = async (file, folder) => {
+      const url = await uploadProductImage(req.storage, file, folder);
+      uploadedUrls.push(url);
+      return url;
+    };
 
-    if (sectionInput.supplied) {
-      try {
-        await syncProductSections(req.db, created.id, sectionInput.sections);
-      } catch (sectionError) {
-        // Do not leave a half-created product behind when its placements fail.
-        await req.db.from('products').delete().eq('id', created.id);
-        throw sectionError;
-      }
-    }
-
-    let primaryUrl = null;
-    if (primary) {
-      primaryUrl = await uploadProductImage(req.db, primary, payload.slug);
-      const { error: imageError } = await req.db
-        .from('products')
-        .update({ image_url: primaryUrl })
-        .eq('id', created.id);
-      if (imageError) throw imageError;
-      await setPrimaryImage(req.db, created.id, primaryUrl);
-    }
-
+    const primaryUrl = primary ? await uploadFile(primary, payload.slug) : null;
     const galleryUrls = [];
     for (const file of gallery) {
-      galleryUrls.push(await uploadProductImage(req.db, file, payload.slug));
+      galleryUrls.push(await uploadFile(file, payload.slug));
     }
-    if (galleryUrls.length) await addProductImages(req.db, created.id, galleryUrls);
 
     if (colorVariants && colorVariants.length) {
       const resolved = resolveColorVariantImages(colorVariants, {
@@ -2209,21 +2296,26 @@ app.post('/api/admin/products', requireAdmin, PRODUCT_UPLOAD, async (req, res) =
         uploadedGalleryUrls: galleryUrls
       });
       if (resolved.error) {
-        await req.db.from('products').delete().eq('id', created.id);
+        await removeUploadedObjects(req.storage, uploadedUrls);
         return res.status(400).json({ error: resolved.error });
       }
-      const { error: variantsError } = await req.db
-        .from('products')
-        .update({ color_variants: resolved.variants })
-        .eq('id', created.id);
-      if (variantsError) throw variantsError;
+      payload.color_variants = resolved.variants;
     }
 
-    const { data: full } = await req.db
-      .from('products')
-      .select('*, categories (name, slug), product_images (*), product_sections (section)')
-      .eq('id', created.id)
-      .maybeSingle();
+    let created;
+    try {
+      created = await catalog.createProduct({
+        payload,
+        sections: sectionInput.supplied ? sectionInput.sections : undefined,
+        primaryUrl,
+        galleryUrls
+      });
+    } catch (error) {
+      await removeUploadedObjects(req.storage, uploadedUrls);
+      throw error;
+    }
+
+    const full = await catalog.getProductById(created.id);
     res.status(201).json(withProductSections([full || created])[0]);
   } catch (error) {
     fail(res, error);
@@ -2231,7 +2323,10 @@ app.post('/api/admin/products', requireAdmin, PRODUCT_UPLOAD, async (req, res) =
 });
 
 // Update a product. Partial update: only supplied keys change. An `image` file
-// replaces the hero photo; `images` files are appended to the gallery.
+// replaces the hero photo; `images` files are appended to the gallery. The
+// product row, its placements and its gallery rows are written in one
+// transaction (catalog.updateProduct); uploaded files are removed again if that
+// write fails.
 app.put('/api/admin/products/:id', requireAdmin, PRODUCT_UPLOAD, async (req, res) => {
   try {
     if (!isUuid(req.params.id)) {
@@ -2246,12 +2341,7 @@ app.put('/api/admin/products/:id', requireAdmin, PRODUCT_UPLOAD, async (req, res
     const colorVariants = payload.color_variants;
     if (colorVariants !== undefined) delete payload.color_variants;
 
-    const { data: existing, error: existingError } = await req.db
-      .from('products')
-      .select('id, slug, image_url')
-      .eq('id', req.params.id)
-      .maybeSingle();
-    if (existingError) throw existingError;
+    const existing = await catalog.getProductBasics(req.params.id);
     if (!existing) return res.status(404).json({ error: 'Product not found' });
 
     const { primary, gallery } = uploadedFiles(req);
@@ -2265,12 +2355,9 @@ app.put('/api/admin/products/:id', requireAdmin, PRODUCT_UPLOAD, async (req, res
         (variant) => variant.image_ref && variant.image_ref.startsWith('gallery:')
       )
     ) {
-      const { data: images, error: imagesError } = await req.db
-        .from('product_images')
-        .select('id, url')
-        .eq('product_id', existing.id);
-      if (imagesError) throw imagesError;
-      for (const image of images || []) galleryById.set(image.id, image.url);
+      for (const image of await catalog.listProductImages(existing.id)) {
+        galleryById.set(image.id, image.url);
+      }
     }
 
     const refError = validateColorVariantRefs(colorVariants || [], {
@@ -2281,14 +2368,20 @@ app.put('/api/admin/products/:id', requireAdmin, PRODUCT_UPLOAD, async (req, res
     if (refError) return res.status(400).json({ error: refError });
 
     // Upload after the existence check so a bad id cannot leave files behind.
+    const uploadedUrls = [];
+    const uploadFile = async (file) => {
+      const url = await uploadProductImage(req.storage, file, uploadSlug);
+      uploadedUrls.push(url);
+      return url;
+    };
     let primaryUrl = null;
     if (primary) {
-      primaryUrl = await uploadProductImage(req.db, primary, uploadSlug);
+      primaryUrl = await uploadFile(primary);
       payload.image_url = primaryUrl;
     }
     const galleryUrls = [];
     for (const file of gallery) {
-      galleryUrls.push(await uploadProductImage(req.db, file, uploadSlug));
+      galleryUrls.push(await uploadFile(file));
     }
 
     if (colorVariants !== undefined) {
@@ -2299,7 +2392,10 @@ app.put('/api/admin/products/:id', requireAdmin, PRODUCT_UPLOAD, async (req, res
             uploadedGalleryUrls: galleryUrls
           })
         : { variants: [] };
-      if (resolved.error) return res.status(400).json({ error: resolved.error });
+      if (resolved.error) {
+        await removeUploadedObjects(req.storage, uploadedUrls);
+        return res.status(400).json({ error: resolved.error });
+      }
       payload.color_variants = resolved.variants;
     }
 
@@ -2308,30 +2404,23 @@ app.put('/api/admin/products/:id', requireAdmin, PRODUCT_UPLOAD, async (req, res
       galleryUrls.length === 0 &&
       !sectionInput.supplied
     ) {
+      await removeUploadedObjects(req.storage, uploadedUrls);
       return res.status(400).json({ error: 'No supported fields supplied' });
     }
 
-    if (Object.keys(payload).length > 0) {
-      const { error: updateError } = await req.db
-        .from('products')
-        .update(payload)
-        .eq('id', existing.id);
-      if (updateError) throw updateError;
+    try {
+      await catalog.updateProduct(existing.id, {
+        payload,
+        sections: sectionInput.supplied ? sectionInput.sections : undefined,
+        primaryUrl,
+        galleryUrls
+      });
+    } catch (error) {
+      await removeUploadedObjects(req.storage, uploadedUrls);
+      throw error;
     }
 
-    if (sectionInput.supplied) {
-      await syncProductSections(req.db, existing.id, sectionInput.sections);
-    }
-
-    if (primaryUrl) await setPrimaryImage(req.db, existing.id, primaryUrl);
-    if (galleryUrls.length) await addProductImages(req.db, existing.id, galleryUrls);
-
-    const { data: full, error: fullError } = await req.db
-      .from('products')
-      .select('*, categories (name, slug), product_images (*), product_sections (section)')
-      .eq('id', existing.id)
-      .maybeSingle();
-    if (fullError) throw fullError;
+    const full = await catalog.getProductById(existing.id);
     res.json(withProductSections([full])[0]);
   } catch (error) {
     fail(res, error);
@@ -2340,37 +2429,25 @@ app.put('/api/admin/products/:id', requireAdmin, PRODUCT_UPLOAD, async (req, res
 
 // Delete a product. product_images, cart_items and reviews cascade; order_items
 // keep their row with product_id set to null (see schema.sql), so deleting a
-// product that has been ordered now succeeds.
+// product that has been ordered succeeds. The row delete and its child rows are
+// one transaction (catalog.deleteProduct); the Storage files are cleaned up
+// afterwards, best effort.
 app.delete('/api/admin/products/:id', requireAdmin, async (req, res) => {
   try {
     if (!isUuid(req.params.id)) {
       return res.status(400).json({ error: 'Product id must be a UUID' });
     }
 
-    const { data: images, error: imagesError } = await req.db
-      .from('product_images')
-      .select('url')
-      .eq('product_id', req.params.id);
-    if (imagesError) throw imagesError;
-
-    const { data, error } = await req.db
-      .from('products')
-      .delete()
-      .eq('id', req.params.id)
-      .select()
-      .maybeSingle();
-    if (error) throw error;
-    if (!data) return res.status(404).json({ error: 'Product not found' });
+    const removed = await catalog.deleteProduct(req.params.id);
+    if (!removed) return res.status(404).json({ error: 'Product not found' });
 
     // Best effort: remove the files too. The rows are gone either way.
-    const urls = new Set([...(images || []).map((image) => image.url), data.image_url].filter(Boolean));
-    const paths = [...urls].map(storagePathFromPublicUrl).filter(Boolean);
-    if (paths.length) {
-      const { error: removeError } = await req.db.storage.from('product-images').remove(paths);
-      if (removeError) console.error('Storage cleanup failed:', removeError.message);
-    }
+    const urls = new Set(
+      [...removed.imageUrls, removed.product.image_url].filter(Boolean)
+    );
+    await removeUploadedObjects(req.storage, [...urls]);
 
-    res.json({ success: true, id: data.id });
+    res.json({ success: true, id: removed.product.id });
   } catch (error) {
     fail(res, error);
   }
@@ -2383,23 +2460,12 @@ app.delete('/api/admin/products/:id/images/:imageId', requireAdmin, async (req, 
       return res.status(400).json({ error: 'Product id and image id must be UUIDs' });
     }
 
-    const { data, error } = await req.db
-      .from('product_images')
-      .delete()
-      .eq('id', req.params.imageId)
-      .eq('product_id', req.params.id)
-      .select()
-      .maybeSingle();
-    if (error) throw error;
-    if (!data) return res.status(404).json({ error: 'Image not found' });
+    const removed = await catalog.deleteProductImage(req.params.id, req.params.imageId);
+    if (!removed) return res.status(404).json({ error: 'Image not found' });
 
-    const path = storagePathFromPublicUrl(data.url);
-    if (path) {
-      const { error: removeError } = await req.db.storage.from('product-images').remove([path]);
-      if (removeError) console.error('Storage cleanup failed:', removeError.message);
-    }
+    await removeUploadedObjects(req.storage, [removed.url]);
 
-    res.json({ success: true, id: data.id });
+    res.json({ success: true, id: removed.id });
   } catch (error) {
     fail(res, error);
   }
@@ -2408,19 +2474,7 @@ app.delete('/api/admin/products/:id/images/:imageId', requireAdmin, async (req, 
 // All orders, any customer
 app.get('/api/admin/orders', requireAdmin, async (req, res) => {
   try {
-    let query = req.db
-      .from('orders')
-      .select('*, order_items (*, products (id, name, slug))');
-
-    if (req.query.status) query = query.eq('status', req.query.status);
-    if (req.query.limit) {
-      const limit = parseInt(req.query.limit, 10);
-      if (Number.isFinite(limit) && limit > 0) query = query.limit(limit);
-    }
-
-    const { data, error } = await query.order('created_at', { ascending: false });
-    if (error) throw error;
-    res.json(data || []);
+    res.json(await orders.listAllOrders({ status: req.query.status, limit: req.query.limit }));
   } catch (error) {
     fail(res, error);
   }
@@ -2462,16 +2516,13 @@ app.put('/api/admin/orders/:id/status', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'No supported fields supplied' });
     }
 
-    const { data, error } = await req.db
-      .from('orders')
-      .update(updates)
-      .eq('id', req.params.id)
-      .select()
-      .maybeSingle();
-    if (error) throw error;
-    if (!data) return res.status(404).json({ error: 'Order not found' });
+    // The status change and the stock it releases are one transaction
+    // (orders.setOrderStatus): cancelling an order that still holds stock puts
+    // the units back in the same commit, exactly once.
+    const updated = await orders.setOrderStatus(req.params.id, updates);
+    if (!updated) return res.status(404).json({ error: 'Order not found' });
 
-    res.json(data);
+    res.json(updated);
   } catch (error) {
     fail(res, error);
   }
@@ -2480,12 +2531,12 @@ app.put('/api/admin/orders/:id/status', requireAdmin, async (req, res) => {
 // ---------------------------------------------------------------------------
 // Admin user management
 // ---------------------------------------------------------------------------
-// Emails, confirmation state and the app_metadata role live in auth.users,
-// which PostgREST cannot read. The API holds no service_role key, so the
-// directory is read through public.admin_list_users() and roles are changed
-// through public.admin_set_user_role(). Both are SECURITY DEFINER and check
-// public.is_admin() inside SQL too, so a non-admin calling the RPC straight
-// through PostgREST gets zero rows / an error instead of account data.
+// Emails, confirmation state and the app_metadata role live in auth.users. The
+// API reads and updates that table through its own database role (accounts.js),
+// which policies.sql grants exactly `select on auth.users` and
+// `update (raw_app_meta_data) on auth.users`. Every route here is behind
+// requireAdmin, which checks the signed app_metadata claim before any query
+// runs.
 const USER_ROLES = ['customer', 'admin'];
 
 // All accounts, newest first, with profile details, account status and how
@@ -2496,53 +2547,34 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
   try {
     const search =
       typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
-    const { data, error } = await req.db.rpc('admin_list_users', {
-      p_search: search || null,
-      p_user_id: null
-    });
-    if (error) throw error;
-    res.json(data || []);
+    res.json(await accounts.listUsers({ search: search || null }));
   } catch (error) {
     fail(res, error);
   }
 });
 
 // One account with everything they have done: profile, orders (with items and
-// products) and reviews. Profiles and orders are read with the admin's own JWT
-// so the admin RLS policies decide the rows; the RPC only adds the auth.users
-// columns.
+// products) and reviews.
 app.get('/api/admin/users/:id', requireAdmin, async (req, res) => {
   try {
     if (!isUuid(req.params.id)) {
       return res.status(400).json({ error: 'User id must be a UUID' });
     }
-    const [accountResult, profileResult, ordersResult, reviewsResult] = await Promise.all([
-      req.db.rpc('admin_list_users', { p_search: null, p_user_id: req.params.id }),
-      req.db.from('profiles').select('*').eq('id', req.params.id).maybeSingle(),
-      req.db
-        .from('orders')
-        .select('*, order_items (*, products (id, name, slug))')
-        .eq('user_id', req.params.id)
-        .order('created_at', { ascending: false }),
-      req.db
-        .from('reviews')
-        .select('*, products (id, name, slug)')
-        .eq('user_id', req.params.id)
-        .order('created_at', { ascending: false })
+    const [accountRows, profile, customerOrders, customerReviews] = await Promise.all([
+      accounts.listUsers({ userId: req.params.id }),
+      accounts.getProfile(req.params.id),
+      orders.listOrdersForUser(req.params.id, { productShape: orders.PRODUCT_BRIEF }),
+      accounts.reviewsForUser(req.params.id)
     ]);
-    if (accountResult.error) throw accountResult.error;
-    if (profileResult.error) throw profileResult.error;
-    if (ordersResult.error) throw ordersResult.error;
-    if (reviewsResult.error) throw reviewsResult.error;
 
-    const account = (accountResult.data || [])[0];
+    const account = accountRows[0];
     if (!account) return res.status(404).json({ error: 'User not found' });
 
     res.json({
       user: account,
-      profile: profileResult.data || null,
-      orders: ordersResult.data || [],
-      reviews: reviewsResult.data || []
+      profile: profile || null,
+      orders: customerOrders,
+      reviews: customerReviews
     });
   } catch (error) {
     fail(res, error);
@@ -2550,8 +2582,6 @@ app.get('/api/admin/users/:id', requireAdmin, async (req, res) => {
 });
 
 // Edit a customer's profile details (name, phone, saved delivery address).
-// The update runs as the admin against the profiles RLS policies, so the
-// database - not just requireAdmin - is what proves the caller may write.
 app.put('/api/admin/users/:id', requireAdmin, async (req, res) => {
   try {
     if (!isUuid(req.params.id)) {
@@ -2562,24 +2592,18 @@ app.put('/api/admin/users/:id', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: parseError });
     }
 
-    const { data, error } = await req.db
-      .from('profiles')
-      .update(updates)
-      .eq('id', req.params.id)
-      .select()
-      .maybeSingle();
-    if (error) throw error;
-    if (!data) return res.status(404).json({ error: 'User profile not found' });
-    res.json(data);
+    const updated = await accounts.updateProfile(req.params.id, updates);
+    if (!updated) return res.status(404).json({ error: 'User profile not found' });
+    res.json(updated);
   } catch (error) {
     fail(res, error);
   }
 });
 
-// Promote a customer to admin or demote an admin back to customer. Goes
-// through public.admin_set_user_role() because app_metadata lives in
-// auth.users. The user must sign in again before the new claim reaches their
-// token; a session already open keeps the old role until it expires.
+// Promote a customer to admin or demote an admin back to customer. app_metadata
+// is what is_admin() reads in the RLS policies. The user must sign in again
+// before the new claim reaches their token; a session already open keeps the
+// old role until it expires.
 app.put('/api/admin/users/:id/role', requireAdmin, async (req, res) => {
   try {
     if (!isUuid(req.params.id)) {
@@ -2594,13 +2618,9 @@ app.put('/api/admin/users/:id/role', requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'You cannot remove your own admin role.' });
     }
 
-    const { data, error } = await req.db.rpc('admin_set_user_role', {
-      p_user_id: req.params.id,
-      p_role: role
-    });
-    if (error) throw error;
-    if (!data) return res.status(404).json({ error: 'User not found' });
-    res.json(data);
+    const result = await accounts.setUserRole(req.params.id, role);
+    if (!result) return res.status(404).json({ error: 'User not found' });
+    res.json(result);
   } catch (error) {
     fail(res, error);
   }
@@ -2646,7 +2666,7 @@ app.use((error, req, res, next) => {
 if (require.main === module) {
   app.listen(PORT, () => {
     console.log(`AffordableComfort API listening on port ${PORT}`);
-    console.log('Database access: caller JWT only, RLS enforced, no service_role key.');
+    console.log('Database access: service-owned transactions over DATABASE_URL (db.js), RLS on the public key.');
   });
 }
 
@@ -2656,7 +2676,8 @@ module.exports = app;
 module.exports.helpers = {
   isUuid,
   isDatabaseUnavailable,
-  ilikeValue,
+  cronRequestAuthorized,
+  orderPaymentWindowMinutes,
   parseProfileAddress,
   parseProfilePayload,
   normalizeCurrency,
@@ -2674,11 +2695,42 @@ module.exports.helpers = {
   withDeliverySettings,
   storagePathFromPublicUrl,
   summarizeRatings,
-  summarizeReviewEligibility,
+  summarizeReviewEligibility: reviewOps.summarizeReviewEligibility,
   DEFAULT_LANDING_CONTENT,
   DEFAULT_DELIVERY_SETTINGS,
   POSTGREST_ORDER_STATUSES: ORDER_STATUSES,
-  POSTGREST_PAYMENT_STATUSES: PAYMENT_STATUSES
+  POSTGREST_PAYMENT_STATUSES: PAYMENT_STATUSES,
+  // Service-layer helpers, re-exported so the unit tests can exercise the rules
+  // without a server, a network or a database.
+  ilikePattern: catalog.ilikePattern,
+  deliveryFee: rules.deliveryFee,
+  orderTotals: rules.orderTotals,
+  roundMoney: rules.roundMoney,
+  normalizeOrderCurrency: rules.normalizeOrderCurrency,
+  currencyLabel: rules.currencyLabel,
+  profileNamesFromUser: accounts.profileNamesFromUser,
+  databaseSsl: db.databaseSsl,
+  normalizeDatabaseUrl: db.normalizeDatabaseUrl,
+  databaseConfigured: db.databaseConfigured,
+  // Payment helpers (payments.js).
+  paystackSecretKey: payments.paystackSecretKey,
+  paystackConfigured: payments.paystackConfigured,
+  supportedCurrencies: payments.supportedCurrencies,
+  paymentChannels: payments.paymentChannels,
+  storefrontUrl: payments.storefrontUrl,
+  paymentCallbackUrl: payments.paymentCallbackUrl,
+  toMinorUnits: payments.toMinorUnits,
+  newPaymentReference: payments.newPaymentReference,
+  paymentReferenceIsValid: payments.paymentReferenceIsValid,
+  signatureIsValid: payments.signatureIsValid,
+  normalizeGatewayData: payments.normalizeGatewayData,
+  readVerifyResponse: payments.readVerifyResponse,
+  parseWebhookEvent: payments.parseWebhookEvent,
+  evaluatePayment: payments.evaluatePayment,
+  mismatchNote: payments.mismatchNote,
+  initializeTransaction: payments.initializeTransaction,
+  verifyTransaction: payments.verifyTransaction,
+  REFERENCE_PATTERN: payments.REFERENCE_PATTERN
 };
 
 

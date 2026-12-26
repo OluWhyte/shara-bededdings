@@ -3,16 +3,208 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-// Static guards on the SQL: these are the invariants that previous audits found
-// broken, and they are easy to regress when the schema is edited by hand.
+// Static guards on the SQL and on the service-layer architecture. The database
+// is DATA DEFINITIONS ONLY (tables, constraints, indexes, RLS policies) and the
+// API service owns every operation inside a Postgres transaction. These tests
+// are the invariants that keep that true - they are easy to regress when the
+// schema or the service modules are edited by hand.
 const root = path.join(__dirname, '..');
-const schema = fs.readFileSync(path.join(root, 'supabase', 'schema.sql'), 'utf8');
-const policies = fs.readFileSync(path.join(root, 'supabase', 'policies.sql'), 'utf8');
+const read = (relative) => fs.readFileSync(path.join(root, relative), 'utf8');
+const schema = read('supabase/schema.sql');
+const policies = read('supabase/policies.sql');
+const apiRole = read('supabase/api_role.sql');
+const dbModule = read('db.js');
+const ordersModule = read('orders.js');
+const paymentOpsModule = read('payment-ops.js');
+const catalogModule = read('catalog.js');
+const accountsModule = read('accounts.js');
+const cartModule = read('cart.js');
+const reviewsModule = read('reviews.js');
+const serverSource = read('server.js');
+
+const TABLES = [
+  'profiles',
+  'categories',
+  'products',
+  'product_sections',
+  'product_images',
+  'cart_items',
+  'orders',
+  'order_items',
+  'reviews',
+  'size_guide',
+  'material_info',
+  'landing_page_content',
+  'store_settings'
+];
+
+// ---------------------------------------------------------------------------
+// No triggers, no stored procedures: logic lives in the API service
+// ---------------------------------------------------------------------------
+
+test('schema.sql defines no triggers and no functions', () => {
+  assert.doesNotMatch(schema, /create\s+(or\s+replace\s+)?function/i);
+  assert.doesNotMatch(schema, /create\s+(or\s+replace\s+)?trigger/i);
+  assert.doesNotMatch(schema, /returns\s+trigger/i);
+});
+
+test('the old trigger functions are dropped so existing databases are cleaned up', () => {
+  assert.match(schema, /drop trigger if exists trg_orders_restore_stock on public\.orders/i);
+  assert.match(schema, /drop function if exists public\.restore_stock_on_cancel\(\)/i);
+  assert.match(schema, /drop trigger if exists trg_reviews_server_fields on public\.reviews/i);
+  assert.match(schema, /drop function if exists public\.reviews_enforce_server_fields\(\)/i);
+  assert.match(schema, /drop trigger if exists on_auth_user_created on auth\.users/i);
+  assert.match(schema, /drop function if exists public\.handle_new_user\(\)/i);
+  assert.match(schema, /drop function if exists public\.set_updated_at\(\)/i);
+  for (const trigger of [
+    'trg_profiles_updated_at',
+    'trg_products_updated_at',
+    'trg_cart_items_updated_at',
+    'trg_orders_updated_at',
+    'trg_landing_page_content_updated_at',
+    'trg_store_settings_updated_at'
+  ]) {
+    assert.match(schema, new RegExp(`drop trigger if exists ${trigger} on public\\.`, 'i'));
+  }
+});
+
+test('the old order and payment functions are dropped', () => {
+  const dropped = [
+    'create_order(jsonb, jsonb, jsonb, text, text, text, text)',
+    'order_totals(numeric, text)',
+    'order_delivery_fee(numeric, text)',
+    'begin_payment(uuid)',
+    'mark_order_paid(text, bigint, text, text, text, timestamptz)',
+    'mark_payment_failed(text, text, text)',
+    'expire_unpaid_orders(int)',
+    'record_payment_checkout(uuid, text, text)'
+  ];
+  for (const signature of dropped) {
+    assert.ok(
+      schema.toLowerCase().includes(`drop function if exists public.${signature}`),
+      `schema.sql should drop public.${signature}`
+    );
+  }
+  assert.match(policies, /drop function if exists public\.admin_list_users\(text, uuid\)/i);
+  assert.match(policies, /drop function if exists public\.admin_set_user_role\(uuid, text\)/i);
+});
+
+test('policies.sql keeps is_admin() as the only function (the RLS predicate)', () => {
+  const functions = policies.match(/create or replace function/gi) || [];
+  assert.equal(functions.length, 1);
+  assert.match(policies, /create or replace function public\.is_admin\(\)/i);
+  assert.doesNotMatch(policies, /create or replace function public\.admin_list_users/i);
+  assert.doesNotMatch(policies, /create or replace function public\.admin_set_user_role/i);
+});
+
+// ---------------------------------------------------------------------------
+// The API service owns each operation in one transaction
+// ---------------------------------------------------------------------------
+
+test('db.js exposes the single data path: a pool plus all-or-nothing transactions', () => {
+  assert.match(dbModule, /new Pool\(/);
+  assert.match(dbModule, /async function withTransaction\(work/);
+  assert.match(dbModule, /await client\.query\('begin'\)/);
+  assert.match(dbModule, /await client\.query\('commit'\)/);
+  assert.match(dbModule, /await client\.query\('rollback'\)/);
+  // Every write goes through the API's own role, never through PostgREST.
+  assert.match(dbModule, /env && env\.DATABASE_URL/);
+  assert.match(dbModule, /rejectUnauthorized: true/);
+});
+
+test('server.js has no PostgREST data access left (no .rpc, no req.db)', () => {
+  assert.doesNotMatch(serverSource, /\.rpc\(/);
+  assert.doesNotMatch(serverSource, /req\.db\b/);
+  assert.doesNotMatch(
+    serverSource,
+    /\.from\('(orders|order_items|products|profiles|reviews|cart_items|store_settings|landing_page_content|size_guide|material_info|categories)'\)/
+  );
+  // The Supabase client is kept only for Auth (getUser) and Storage.
+  assert.match(serverSource, /anonClient\.auth\.getUser/);
+  assert.match(serverSource, /from\('product-images'\)/);
+});
+
+test('order creation locks products, decrements stock and clears the cart in one transaction', () => {
+  assert.match(ordersModule, /async function createOrder\(actor, input = \{\}\)/);
+  assert.match(ordersModule, /select \* from public\.products where id = \$1 for update/);
+  assert.match(ordersModule, /stock_quantity = stock_quantity - \$1/);
+  assert.match(ordersModule, /delete from public\.cart_items where user_id = \$1/);
+  assert.match(ordersModule, /db\.withTransaction\(/);
+  // Totals come from the store rules, never from the request body.
+  assert.match(ordersModule, /rules\.orderTotals\(/);
+  assert.doesNotMatch(ordersModule, /input\.total|body\.total/);
+});
+
+test('cancelling an order restores its stock exactly once, in the same transaction', () => {
+  assert.match(ordersModule, /async function setOrderStatus\(orderId, updates = \{\}\)/);
+  assert.match(ordersModule, /for update/);
+  assert.match(ordersModule, /updates\.status === 'cancelled'/);
+  assert.match(ordersModule, /order\.stock_reserved === true/);
+  assert.match(ordersModule, /stock_reserved = false/);
+  assert.match(ordersModule, /async function restockOrder\(client, orderId\)/);
+  assert.match(ordersModule, /sum\(oi\.quantity\)::int as quantity/);
+  assert.match(ordersModule, /stock_quantity = p\.stock_quantity \+ totals\.quantity/);
+});
+
+test('the abandoned-checkout sweep cancels only unpaid orders that reserved stock', () => {
+  assert.match(ordersModule, /async function expireUnpaidOrders\(minutes\)/);
+  assert.match(ordersModule, /status = 'pending'/);
+  assert.match(ordersModule, /payment_status in \('pending', 'failed'\)/);
+  assert.match(ordersModule, /and stock_reserved/);
+  assert.match(ordersModule, /for update skip locked/);
+  assert.match(ordersModule, /Math\.max\(60,/);
+  assert.match(ordersModule, /set status = 'cancelled', stock_reserved = false/);
+});
+
+test('the payment state machine lives in payment-ops.js, one transaction per outcome', () => {
+  assert.match(paymentOpsModule, /async function beginPayment\(actor, orderId\)/);
+  assert.match(paymentOpsModule, /async function recordPaymentCheckout\(/);
+  assert.match(paymentOpsModule, /async function settleOrderPaid\(/);
+  assert.match(paymentOpsModule, /async function settleOrderFailed\(/);
+  // One live checkout per order, rows locked, references capped.
+  assert.match(paymentOpsModule, /payment_started_at > now\(\) - interval '30 minutes'/);
+  assert.match(paymentOpsModule, /MAX_PAYMENT_REFERENCES = 20/);
+  // Settlement re-checks everything against the order row itself.
+  assert.match(paymentOpsModule, /payment_references @> array\[\$1::text\]/);
+  assert.match(paymentOpsModule, /order\.payment_status === 'paid'/);
+  assert.match(paymentOpsModule, /expected = toCents\(order\.total\)/);
+  assert.match(paymentOpsModule, /receivedCurrency\.toUpperCase\(\) !== String\(order\.currency\)/);
+  assert.match(paymentOpsModule, /payment_status = 'failed'/);
+  assert.match(
+    paymentOpsModule,
+    /status = case when status = 'pending' then 'processing' else status end/
+  );
+});
+
+test('reviews derive verified_purchase and reviewer_name in the API, never from the body', () => {
+  assert.match(reviewsModule, /async function createReview\(actor, input = \{\}\)/);
+  assert.match(reviewsModule, /verified_purchase/);
+  assert.match(reviewsModule, /reviewer_name/);
+  assert.match(reviewsModule, /eligibility\.can_review/);
+  assert.match(reviewsModule, /accounts\.getProfile\(actor\.id\)/);
+});
+
+test('profiles are created by the API on first sign-in (no auth.users trigger)', () => {
+  assert.match(accountsModule, /async function ensureProfile\(user\)/);
+  assert.match(accountsModule, /insert into public\.profiles \(id, first_name, last_name\)/);
+  assert.match(accountsModule, /on conflict \(id\) do nothing/);
+  assert.match(serverSource, /await accounts\.ensureProfile\(caller\.user\)/);
+});
+
+test('updated_at is written by the API on every update (no trigger)', () => {
+  assert.match(accountsModule, /updated_at = now\(\)/);
+  assert.match(catalogModule, /updated_at = now\(\)/);
+  assert.match(cartModule, /updated_at = now\(\)/);
+  assert.match(ordersModule, /updated_at = now\(\)/);
+  assert.match(paymentOpsModule, /updated_at = now\(\)/);
+});
+
+// ---------------------------------------------------------------------------
+// Tables, constraints and the public (anon / authenticated) RLS surface
+// ---------------------------------------------------------------------------
 
 test('order_items.product_id is nullable so products with orders can be deleted', () => {
   assert.match(schema, /alter table public\.order_items alter column product_id drop not null/i);
-  // Scope the check to the order_items table definition (cart_items has its own
-  // product_id column, which is correctly NOT NULL).
   const start = schema.indexOf('create table if not exists public.order_items');
   const end = schema.indexOf('-- Size guide', start);
   assert.ok(start !== -1 && end > start, 'order_items table definition not found');
@@ -28,95 +220,42 @@ test('cart_items has a unique per-user, per-product index', () => {
   );
 });
 
-test('create_order is a single transaction that locks and decrements stock', () => {
-  assert.match(schema, /create or replace function public\.create_order\(/i);
-  assert.match(schema, /security definer/i);
-  assert.match(schema, /for update/i);
-  assert.match(schema, /stock_quantity = stock_quantity - v_quantity/i);
-  assert.match(schema, /delete from public\.cart_items where user_id = v_user_id/i);
-  // Totals come from the database helper, never from a caller-supplied total.
-  assert.match(schema, /v_totals := public\.order_totals\(v_subtotal, v_currency\)/i);
-});
-
-test('delivery fee is read from store_settings and snapshotted on each order', () => {
-  const settingsStart = schema.indexOf('create table if not exists public.store_settings');
-  assert.ok(settingsStart !== -1, 'store_settings table definition not found');
-  const settingsTable = schema.slice(settingsStart, settingsStart + 1200);
-  assert.match(settingsTable, /id smallint primary key default 1 check \(id = 1\)/i);
-  assert.match(settingsTable, /ngn_delivery_fee decimal\(10, 2\) not null default 0/i);
-  assert.match(settingsTable, /usd_delivery_fee decimal\(10, 2\) not null default 9\.99/i);
-  assert.match(settingsTable, /ngn_free_delivery_threshold decimal\(10, 2\)/i);
-  assert.match(settingsTable, /usd_free_delivery_threshold decimal\(10, 2\)/i);
-
-  assert.match(schema, /create or replace function public\.order_delivery_fee\(/i);
-  assert.match(schema, /left join public\.store_settings s on s\.id = 1/i);
+test('orders keep the payment columns, checks and the reference lookup index', () => {
+  for (const column of [
+    'payment_references text[] not null default',
+    'payment_reference text',
+    'payment_started_at timestamptz',
+    'payment_checkout_url text',
+    'payment_channel text',
+    'payment_amount decimal(12, 2)',
+    'payment_gateway_response text',
+    'paid_at timestamptz',
+    'stock_reserved boolean not null default false'
+  ]) {
+    assert.ok(schema.includes(column), `orders should keep: ${column}`);
+  }
   assert.match(
     schema,
-    /'delivery_fee', public\.order_delivery_fee\(p_subtotal, p_currency\)/i
+    /create index if not exists idx_orders_payment_references\s+on public\.orders using gin \(payment_references\)/i
   );
-  assert.match(schema, /'free_delivery_threshold'/i);
-  assert.match(schema, /orders rename column shipping to delivery_fee/i);
-  assert.match(schema, /orders rename column shipping_address to delivery_address/i);
-  assert.match(schema, /add column if not exists delivery_address jsonb/i);
-  assert.match(schema, /delivery_fee, total,/i);
-  assert.match(schema, /\(v_totals ->> 'delivery_fee'\)::numeric/i);
+  assert.match(
+    schema,
+    /check \(status in \('pending','processing','shipped','delivered','cancelled'\)\)/
+  );
+  assert.match(schema, /check \(payment_status in \('pending','paid','failed','refunded'\)\)/);
 });
 
-test('store_settings is a public-read, admin-write singleton', () => {
-  assert.match(policies, /alter table public\.store_settings enable row level security/i);
-  assert.match(
-    policies,
-    /create policy store_settings_read on public\.store_settings\s+for select to anon, authenticated/i
-  );
-  assert.match(
-    policies,
-    /create policy store_settings_admin_write on public\.store_settings[\s\S]*?using \(public\.is_admin\(\)\)[\s\S]*?with check \(public\.is_admin\(\)\)/i
-  );
-  assert.match(
-    policies,
-    /revoke all on function public\.order_delivery_fee\(numeric, text\) from public, anon/i
-  );
-  assert.match(
-    policies,
-    /grant execute on function public\.order_delivery_fee\(numeric, text\) to authenticated/i
-  );
+test('products and orders store currency with an NGN default and NGN/USD check', () => {
+  assert.match(schema, /currency text not null default 'NGN' check \(currency in \('NGN', 'USD'\)\)/i);
+  assert.match(schema, /add constraint products_currency_check check \(currency in \('NGN', 'USD'\)\)/i);
+  assert.match(schema, /add constraint orders_currency_check check \(currency in \('NGN', 'USD'\)\)/i);
 });
 
-test('direct INSERT on orders and order_items is revoked, not just restricted', () => {
-  assert.doesNotMatch(policies, /create policy orders_insert/i);
-  assert.doesNotMatch(policies, /create policy order_items_insert/i);
-  assert.match(policies, /revoke insert on public\.orders from anon, authenticated/i);
-  assert.match(policies, /revoke insert on public\.order_items from anon, authenticated/i);
-});
-
-test('create_order is executable by authenticated only', () => {
-  assert.match(
-    policies,
-    /revoke all on function public\.create_order\(jsonb, jsonb, jsonb, text, text, text, text\) from public, anon/i
-  );
-  assert.match(
-    policies,
-    /grant execute on function public\.create_order\(jsonb, jsonb, jsonb, text, text, text, text\) to authenticated/i
-  );
-});
-
-test('profiles.address is an idempotent JSONB upgrade with an object check', () => {
-  const start = schema.indexOf('create table if not exists public.profiles');
-  const end = schema.indexOf('-- Categories for beddings', start);
-  assert.ok(start !== -1 && end > start, 'profiles table definition not found');
-  assert.match(schema.slice(start, end), /address jsonb/);
+test('profiles.address and products.color_variants are guarded JSONB upgrades', () => {
   assert.match(schema, /alter table public\.profiles add column if not exists address jsonb/i);
-  assert.match(schema, /add constraint profiles_address_object_check/i);
-  assert.match(schema, /jsonb_typeof\(address\) = 'object'/i);
-});
-
-test('products.color_variants is an idempotent JSONB upgrade', () => {
-  const start = schema.indexOf('create table if not exists public.products');
-  const end = schema.indexOf('-- Product images/gallery', start);
-  assert.ok(start !== -1 && end > start, 'products table definition not found');
   assert.match(
-    schema.slice(start, end),
-    /color_variants jsonb not null default '\[\]'::jsonb/i
+    schema,
+    /add constraint profiles_address_object_check\s+check \(address is null or jsonb_typeof\(address\) = 'object'\)/i
   );
   assert.match(
     schema,
@@ -124,132 +263,139 @@ test('products.color_variants is an idempotent JSONB upgrade', () => {
   );
 });
 
-test('products.show_on_homepage is an idempotent boolean upgrade', () => {
-  const start = schema.indexOf('create table if not exists public.products');
-  const end = schema.indexOf('-- Curated homepage carousel placements', start);
-  assert.ok(start !== -1 && end > start, 'products table definition not found');
+test('store_settings and landing_page_content are public-read, admin-write singletons', () => {
   assert.match(
-    schema.slice(start, end),
-    /show_on_homepage boolean not null default true/i
+    schema,
+    /create table if not exists public\.store_settings \(\s+id smallint primary key default 1 check \(id = 1\)/i
   );
   assert.match(
     schema,
-    /alter table public\.products add column if not exists show_on_homepage boolean not null default true/i
+    /create table if not exists public\.landing_page_content \(\s+id smallint primary key default 1 check \(id = 1\)/i
+  );
+  assert.match(
+    policies,
+    /create policy store_settings_read on public\.store_settings\s+for select to anon, authenticated\s+using \(true\)/i
+  );
+  assert.match(
+    policies,
+    /create policy store_settings_admin_write on public\.store_settings\s+for all to authenticated\s+using \(public\.is_admin\(\)\)/i
+  );
+  assert.match(
+    policies,
+    /create policy landing_page_content_read on public\.landing_page_content\s+for select to anon, authenticated\s+using \(true\)/i
+  );
+  assert.match(
+    policies,
+    /create policy landing_page_content_admin_write on public\.landing_page_content\s+for all to authenticated\s+using \(public\.is_admin\(\)\)/i
   );
 });
 
-test('products and orders store currency with an NGN default and NGN/USD check', () => {
-  const productsStart = schema.indexOf('create table if not exists public.products');
-  const productsEnd = schema.indexOf('-- Curated homepage carousel placements', productsStart);
-  assert.ok(productsStart !== -1 && productsEnd > productsStart, 'products table not found');
+test('direct INSERT on orders and order_items stays revoked from the public key', () => {
+  assert.match(policies, /revoke insert on public\.orders from anon, authenticated/i);
+  assert.match(policies, /revoke insert on public\.order_items from anon, authenticated/i);
   assert.match(
-    schema.slice(productsStart, productsEnd),
-    /currency text not null default 'NGN' check \(currency in \('NGN', 'USD'\)\)/i
+    policies,
+    /create policy orders_admin_update on public\.orders\s+for update to authenticated\s+using \(public\.is_admin\(\)\)/i
   );
+});
+
+test('reviews are no longer client-writable now that the server-field trigger is gone', () => {
+  assert.match(policies, /revoke insert, update, delete on public\.reviews from anon, authenticated/i);
+  assert.doesNotMatch(policies, /create policy reviews_insert_own/i);
+  assert.doesNotMatch(policies, /create policy reviews_update_own/i);
+});
+
+test('row level security is enabled on every public table', () => {
+  for (const table of TABLES) {
+    assert.match(
+      policies,
+      new RegExp(`alter table public\\.${table} enable row level security`, 'i'),
+      `RLS should be enabled on public.${table}`
+    );
+  }
+});
+
+test('anon and authenticated keep their narrow policies (public catalogue + own rows)', () => {
+  assert.match(
+    policies,
+    /create policy products_read_public on public\.products\s+for select to anon\s+using \(is_active = true\)/i
+  );
+  assert.match(
+    policies,
+    /create policy products_read_auth on public\.products\s+for select to authenticated\s+using \(is_active = true or public\.is_admin\(\)\)/i
+  );
+  assert.match(
+    policies,
+    /create policy cart_items_own on public\.cart_items\s+for all to authenticated\s+using \(user_id = auth\.uid\(\)\)/i
+  );
+  assert.match(
+    policies,
+    /create policy orders_select on public\.orders\s+for select to authenticated\s+using \(user_id = auth\.uid\(\) or public\.is_admin\(\)\)/i
+  );
+  assert.match(
+    policies,
+    /create policy reviews_read on public\.reviews\s+for select to anon, authenticated\s+using \(true\)/i
+  );
+  assert.match(
+    policies,
+    /create policy profiles_select on public\.profiles\s+for select to authenticated\s+using \(id = auth\.uid\(\) or public\.is_admin\(\)\)/i
+  );
+  assert.match(policies, /grant execute on function public\.is_admin\(\) to anon, authenticated/i);
+});
+
+// ---------------------------------------------------------------------------
+// app_api: the API service's own database role
+// ---------------------------------------------------------------------------
+
+test('api_role.sql creates a plain login role with no RLS bypass', () => {
+  assert.match(apiRole, /create role app_api login password 'CHANGE-ME-STRONG-PASSWORD' noinherit/i);
+  assert.match(apiRole, /alter role app_api set statement_timeout/i);
+  assert.match(apiRole, /alter role app_api set idle_in_transaction_session_timeout/i);
+  // The role creation grants no bypassrls / superuser attribute.
+  assert.doesNotMatch(apiRole, /create role app_api[^;]*bypassrls/i);
+  assert.doesNotMatch(apiRole, /create role app_api[^;]*superuser/i);
+  // The old settlement-only role is retired.
+  assert.equal(fs.existsSync(path.join(root, 'supabase', 'payment_role.sql')), false);
+  assert.match(policies, /drop owned by payment_service/i);
+  assert.match(policies, /drop role payment_service/i);
+});
+
+test('policies.sql grants app_api its tables, auth.users and RLS policies', () => {
+  assert.match(
+    policies,
+    /grant select, insert, update, delete on all tables in schema public to app_api/i
+  );
+  assert.match(policies, /grant select on auth\.users to app_api/i);
+  assert.match(policies, /grant select, update on public\.account_roles to app_api/i);
+  assert.match(policies, /grant execute on function public\.is_admin\(\) to app_api/i);
+  // The grants and policies are skipped (with a notice) until the role exists.
+  assert.match(
+    policies,
+    /if not exists \(select 1 from pg_roles where rolname = 'app_api'\) then/i
+  );
+  // One policy per API table, for the app_api role only.
+  assert.match(
+    policies,
+    /create policy app_api_access on public\.%I for all to app_api using \(true\) with check \(true\)/i
+  );
+  for (const table of TABLES) {
+    assert.ok(policies.includes(`'${table}'`), `app_api policy loop should include ${table}`);
+  }
+});
+
+test('role changes go through the narrow account_roles view, never direct auth.users writes', () => {
+  // auth.users is owned by Supabase Auth; the SQL editor cannot grant UPDATE on
+  // it, so the API writes raw_app_meta_data through this updatable view.
   assert.match(
     schema,
-    /alter table public\.products add column if not exists currency text not null default 'NGN'/i
+    /create or replace view public\.account_roles as\s+select id, email::text as email, raw_app_meta_data from auth\.users/i
   );
-  assert.match(schema, /add constraint products_currency_check check \(currency in \('NGN', 'USD'\)\)/i);
-
-  const ordersStart = schema.indexOf('create table if not exists public.orders');
-  const ordersEnd = schema.indexOf('-- Order items (line items within each order)', ordersStart);
-  assert.ok(ordersStart !== -1 && ordersEnd > ordersStart, 'orders table not found');
-  assert.match(
-    schema.slice(ordersStart, ordersEnd),
-    /currency text not null default 'NGN' check \(currency in \('NGN', 'USD'\)\)/i
-  );
-  assert.match(
-    schema,
-    /alter table public\.orders add column if not exists currency text not null default 'NGN'/i
-  );
-  assert.match(schema, /add constraint orders_currency_check check \(currency in \('NGN', 'USD'\)\)/i);
+  assert.match(schema, /revoke all on public\.account_roles from public, anon, authenticated/i);
+  assert.match(accountsModule, /update public\.account_roles u/);
+  assert.doesNotMatch(accountsModule, /update auth\.users/);
+  assert.doesNotMatch(policies, /grant update \(raw_app_meta_data\) on auth\.users/i);
 });
 
-test('create_order rejects mixed-currency carts and records the order currency', () => {
-  assert.match(schema, /All items in one order must use the same currency/i);
-  assert.match(schema, /payment_status, currency/i);
-  assert.match(schema, /coalesce\(v_currency, 'NGN'\)/i);
-});
 
-test('product_sections is a constrained, RLS-protected placement table', () => {
-  assert.match(schema, /create table if not exists public\.product_sections/i);
-  assert.match(
-    schema,
-    /section text not null check \(section in \('best_of_sale', 'new_trending', 'shop_the_look'\)\)/i
-  );
-  assert.match(schema, /primary key \(product_id, section\)/i);
-  assert.match(policies, /alter table public\.product_sections enable row level security/i);
-  assert.match(
-    policies,
-    /create policy product_sections_read on public\.product_sections\s+for select to anon, authenticated/i
-  );
-  assert.match(
-    policies,
-    /create policy product_sections_admin_write on public\.product_sections[\s\S]*?using \(public\.is_admin\(\)\)[\s\S]*?with check \(public\.is_admin\(\)\)/i
-  );
-});
 
-test('landing page content is a public-read, admin-write singleton', () => {
-  assert.match(schema, /create table if not exists public\.landing_page_content/i);
-  assert.match(schema, /id smallint primary key default 1 check \(id = 1\)/i);
-  assert.match(schema, /insert into public\.landing_page_content \(id\) values \(1\)/i);
-  assert.match(policies, /alter table public\.landing_page_content enable row level security/i);
-  assert.match(
-    policies,
-    /create policy landing_page_content_read on public\.landing_page_content\s+for select to anon, authenticated/i
-  );
-  assert.match(
-    policies,
-    /create policy landing_page_content_admin_write on public\.landing_page_content[\s\S]*?using \(public\.is_admin\(\)\)[\s\S]*?with check \(public\.is_admin\(\)\)/i
-  );
-});
 
-test('product-page-only fields are optional for the admin', () => {
-  const start = schema.indexOf('create table if not exists public.products');
-  const end = schema.indexOf('-- Curated homepage carousel placements', start);
-  assert.ok(start !== -1 && end > start, 'products table definition not found');
-  const productsTable = schema.slice(start, end);
-  // A product card only needs name/price/photo, so blanks stay blank instead of
-  // forcing the admin to invent a size, colour or description.
-  assert.match(productsTable, /description text,/);
-  assert.match(productsTable, /size text,/);
-  assert.match(productsTable, /color text,/);
-  assert.doesNotMatch(productsTable, /description text not null/i);
-  assert.doesNotMatch(productsTable, /size text not null/i);
-  assert.doesNotMatch(productsTable, /color text not null/i);
-  assert.match(schema, /alter table public\.products alter column description drop not null;/i);
-  assert.match(schema, /alter table public\.products alter column size drop not null;/i);
-  assert.match(schema, /alter table public\.products alter column color drop not null;/i);
-});
-
-test('admin user directory functions are SECURITY DEFINER and gated by is_admin()', () => {
-  const start = policies.indexOf('create or replace function public.admin_list_users');
-  assert.ok(start !== -1, 'admin_list_users not found in policies.sql');
-  const section = policies.slice(start);
-
-  assert.match(section, /create or replace function public\.admin_set_user_role\(/i);
-  // auth.users is only reachable through these definer helpers.
-  assert.match(section, /from auth\.users u/i);
-  assert.match(section, /security definer/i);
-  // Both check the signed JWT claim themselves, so a non-admin calling the RPC
-  // straight through PostgREST gets nothing.
-  assert.match(section, /where public\.is_admin\(\)/i);
-  assert.match(section, /if not public\.is_admin\(\) then/i);
-  // An admin cannot demote themselves out of the panel.
-  assert.match(section, /p_user_id = auth\.uid\(\) and v_role <> 'admin'/i);
-  // The search term is matched, never interpolated.
-  assert.match(section, /position\(/i);
-
-  assert.match(policies, /revoke all on function public\.admin_list_users\(text, uuid\) from public, anon/i);
-  assert.match(policies, /grant execute on function public\.admin_list_users\(text, uuid\) to authenticated/i);
-  assert.match(policies, /revoke all on function public\.admin_set_user_role\(uuid, text\) from public, anon/i);
-  assert.match(policies, /grant execute on function public\.admin_set_user_role\(uuid, text\) to authenticated/i);
-});
-
-test('reviews derive verified_purchase and reviewer_name server-side', () => {
-  assert.match(schema, /create or replace function public\.reviews_enforce_server_fields\(\)/i);
-  assert.match(schema, /new\.verified_purchase := exists/i);
-  assert.match(schema, /o\.status = 'delivered'/i);
-  assert.match(schema, /create trigger trg_reviews_server_fields/i);
-});

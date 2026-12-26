@@ -1,0 +1,359 @@
+// Order operations - the whole order lifecycle as API-owned transactions.
+//
+// Everything that used to be a database function or trigger lives here instead:
+//   createOrder        <- public.create_order()  (was an RPC)
+//   setOrderStatus     <- the trg_orders_restore_stock trigger + the admin update
+//   expireUnpaidOrders <- public.expire_unpaid_orders() (the abandoned-checkout sweep)
+//
+// Each function is all-or-nothing: it runs in ONE Postgres transaction (see
+// db.withTransaction), so stock is never decremented without an order, an order
+// is never cancelled without its stock (when it held any), and a failure half
+// way leaves the database exactly as it was.
+
+const db = require('./db');
+const rules = require('./order-rules');
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function cleanText(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function toCents(value) {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? Math.round(amount * 100) : NaN;
+}
+
+// The delivery settings singleton, read inside the caller's transaction so the
+// fee an order is priced with is the one in force when the order is written.
+async function readDeliverySettings(client) {
+  const { rows } = await client.query('select * from public.store_settings where id = 1');
+  return rows[0] || null;
+}
+
+// Creates an order, its line items, decrements stock and clears the caller's
+// cart in one transaction. Prices, totals and status are derived from the
+// products table and store settings - never from the request body: the caller
+// supplies only product ids, quantities and (optionally) selected options.
+async function createOrder(actor, input = {}) {
+  if (!actor || !actor.id) throw db.appError(401, 'A valid access token is required');
+
+  const items = Array.isArray(input.items) ? input.items : [];
+  if (items.length === 0) throw db.appError(400, 'items must be a non-empty array');
+  if (!isPlainObject(input.delivery_address)) {
+    throw db.appError(400, 'delivery_address is required');
+  }
+  const email = cleanText(input.email) || cleanText(actor.email);
+  if (!email) throw db.appError(409, 'An email address is required');
+
+  const cleanItems = [];
+  for (const item of items) {
+    if (!item || typeof item.product_id !== 'string' || !UUID_PATTERN.test(item.product_id)) {
+      throw db.appError(400, 'Every item needs a valid product_id');
+    }
+    const quantity = parseInt(item.quantity, 10);
+    if (!Number.isFinite(quantity) || quantity < 1) {
+      throw db.appError(400, 'Item quantities must be positive integers');
+    }
+    cleanItems.push({
+      product_id: item.product_id,
+      quantity,
+      selected_options: isPlainObject(item.selected_options) ? item.selected_options : {}
+    });
+  }
+
+  return db.withTransaction(async (client) => {
+    let currency = null;
+    let subtotalCents = 0;
+    const lines = [];
+
+    for (const item of cleanItems) {
+      // Lock the row: two concurrent orders cannot both pass the stock check
+      // and oversell the same product.
+      const { rows } = await client.query('select * from public.products where id = $1 for update', [
+        item.product_id
+      ]);
+      const product = rows[0];
+      if (!product) throw db.appError(409, `Product ${item.product_id} is unavailable`);
+      if (!product.is_active) throw db.appError(409, `${product.name} is no longer available`);
+      if (product.stock_quantity <= 0) throw db.appError(409, `${product.name} is out of stock`);
+      if (item.quantity > product.stock_quantity) {
+        throw db.appError(409, `Only ${product.stock_quantity} of ${product.name} left in stock`);
+      }
+
+      // An order has one currency. Mixing Naira and Dollar lines would make the
+      // numeric subtotal meaningless, so reject it inside the transaction even
+      // if a product's currency changed while it sat in someone's cart.
+      const productCurrency = rules.normalizeOrderCurrency(product.currency);
+      if (currency === null) currency = productCurrency;
+      else if (currency !== productCurrency) {
+        throw db.appError(409, 'All items in one order must use the same currency');
+      }
+
+      subtotalCents += toCents(product.price) * item.quantity;
+      lines.push({
+        product_id: product.id,
+        quantity: item.quantity,
+        price: product.price,
+        selected_options: item.selected_options
+      });
+
+      await client.query(
+        'update public.products set stock_quantity = stock_quantity - $1, updated_at = now() where id = $2',
+        [item.quantity, product.id]
+      );
+    }
+
+    const orderCurrency = currency || rules.DEFAULT_CURRENCY;
+    const settings = await readDeliverySettings(client);
+    const totals = rules.orderTotals(subtotalCents / 100, orderCurrency, settings);
+
+    const inserted = await client.query(
+      `insert into public.orders (
+         user_id, email, phone, status, payment_status, currency, stock_reserved,
+         subtotal, tax, delivery_fee, total,
+         delivery_address, billing_address, payment_method, notes
+       ) values ($1, $2, $3, 'pending', 'pending', $4, true, $5, $6, $7, $8, $9, $10, $11, $12)
+       returning *`,
+      [
+        actor.id,
+        email,
+        cleanText(input.phone),
+        orderCurrency,
+        totals.subtotal,
+        totals.tax,
+        totals.delivery_fee,
+        totals.total,
+        input.delivery_address,
+        isPlainObject(input.billing_address) ? input.billing_address : input.delivery_address,
+        cleanText(input.payment_method),
+        cleanText(input.notes)
+      ]
+    );
+    const order = inserted.rows[0];
+
+    for (const line of lines) {
+      await client.query(
+        `insert into public.order_items (order_id, product_id, quantity, price, selected_options)
+         values ($1, $2, $3, $4, $5)`,
+        [order.id, line.product_id, line.quantity, line.price, line.selected_options]
+      );
+    }
+
+    // The whole cart is considered ordered and is cleared last, so a failure
+    // above leaves the customer's cart untouched.
+    await client.query('delete from public.cart_items where user_id = $1', [actor.id]);
+
+    return order;
+  });
+}
+
+// Gives the stock of one order back to the catalogue. Summed per product first:
+// one order can hold several lines for the same product. Only ever called
+// inside the transaction that clears stock_reserved, so each reserved order is
+// restocked exactly once and orders that never decremented stock (seeded rows)
+// are never touched.
+async function restockOrder(client, orderId) {
+  await client.query(
+    `update public.products p
+        set stock_quantity = p.stock_quantity + totals.quantity,
+            updated_at = now()
+       from (
+         select oi.product_id, sum(oi.quantity)::int as quantity
+           from public.order_items oi
+          where oi.order_id = $1
+            and oi.product_id is not null
+          group by oi.product_id
+       ) totals
+      where p.id = totals.product_id`,
+    [orderId]
+  );
+}
+
+// Moves an order through its lifecycle (admin). Cancelling an order that is
+// still holding stock gives the stock back in the same transaction that sets
+// the status: the row is locked, the transition is checked, the status and
+// stock_reserved flag are written together and the units go back - so an order
+// can never be cancelled with its stock still out, nor restocked twice (a
+// second cancel sees stock_reserved already false).
+async function setOrderStatus(orderId, updates = {}) {
+  return db.withTransaction(async (client) => {
+    const { rows } = await client.query('select * from public.orders where id = $1 for update', [
+      orderId
+    ]);
+    const order = rows[0];
+    if (!order) return null;
+
+    const restock =
+      updates.status === 'cancelled' &&
+      order.status !== 'cancelled' &&
+      order.stock_reserved === true;
+
+    const sets = ['updated_at = now()'];
+    const params = [];
+    const assign = (column, value) => {
+      params.push(value);
+      sets.push(`${column} = $${params.length}`);
+    };
+    if (updates.status !== undefined) assign('status', updates.status);
+    if (updates.payment_status !== undefined) assign('payment_status', updates.payment_status);
+    if (updates.notes !== undefined) assign('notes', updates.notes);
+    if (restock) sets.push('stock_reserved = false');
+
+    params.push(orderId);
+    const { rows: updated } = await client.query(
+      `update public.orders set ${sets.join(', ')} where id = $${params.length} returning *`,
+      params
+    );
+
+    if (restock) await restockOrder(client, orderId);
+    return updated[0];
+  });
+}
+
+// Releases the stock held by abandoned checkouts. createOrder() reserves stock
+// before any money moves, so an order nobody ever pays would keep its items out
+// of the catalogue: after the payment window (never less than 60 minutes) an
+// unpaid order that reserved stock is cancelled and the units go back. A paid,
+// refunded, shipped or delivered order is never cancelled, and neither is a
+// legacy order that never decremented stock (stock_reserved false).
+async function expireUnpaidOrders(minutes) {
+  const requested = parseInt(minutes, 10);
+  const window = Math.max(60, Number.isFinite(requested) && requested > 0 ? requested : 120);
+
+  return db.withTransaction(async (client) => {
+    // FOR UPDATE SKIP LOCKED: an order a customer is paying for right now is
+    // locked by beginPayment()'s transaction and is simply left for the next
+    // sweep instead of blocking this one.
+    const { rows: expired } = await client.query(
+      `select id from public.orders
+        where status = 'pending'
+          and payment_status in ('pending', 'failed')
+          and stock_reserved
+          and created_at < now() - make_interval(mins => $1)
+        for update skip locked`,
+      [window]
+    );
+    const ids = expired.map((row) => row.id);
+    if (ids.length === 0) return { status: 'ok', expired: 0, minutes: window };
+
+    await client.query(
+      `update public.products p
+          set stock_quantity = p.stock_quantity + totals.quantity,
+              updated_at = now()
+         from (
+           select oi.product_id, sum(oi.quantity)::int as quantity
+             from public.order_items oi
+            where oi.order_id = any($1::uuid[])
+              and oi.product_id is not null
+            group by oi.product_id
+         ) totals
+        where p.id = totals.product_id`,
+      [ids]
+    );
+    await client.query(
+      `update public.orders
+          set status = 'cancelled', stock_reserved = false, updated_at = now()
+        where id = any($1::uuid[])`,
+      [ids]
+    );
+    return { status: 'ok', expired: ids.length, minutes: window };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Order reads
+// ---------------------------------------------------------------------------
+// These replace the PostgREST embeds the routes used to rely on
+// (`select=*, order_items(*, products(*))`). The response shapes are identical:
+// each order carries `order_items`, and each item carries its `products` object
+// (or null when the product was deleted, because order_items.product_id is set
+// to null on product deletion).
+
+const PRODUCT_FULL = 'to_jsonb(p)';
+const PRODUCT_BRIEF = "jsonb_build_object('id', p.id, 'name', p.name, 'slug', p.slug)";
+
+// Attaches `order_items` (each with its product) to plain order rows.
+async function attachOrderItems(orders, productShape = PRODUCT_FULL) {
+  const list = Array.isArray(orders) ? orders : [];
+  if (list.length === 0) return list;
+  const items = await db.query(
+    `select oi.*,
+            case when p.id is null then null else ${productShape} end as products
+       from public.order_items oi
+       left join public.products p on p.id = oi.product_id
+      where oi.order_id = any($1::uuid[])
+      order by oi.created_at, oi.id`,
+    [list.map((order) => order.id)]
+  );
+  const byOrder = new Map();
+  for (const item of items) {
+    if (!byOrder.has(item.order_id)) byOrder.set(item.order_id, []);
+    byOrder.get(item.order_id).push(item);
+  }
+  return list.map((order) => ({ ...order, order_items: byOrder.get(order.id) || [] }));
+}
+
+// Orders for one customer, newest first, with items and full product rows.
+async function listOrdersForUser(userId, { productShape = PRODUCT_FULL } = {}) {
+  const orders = await db.query(
+    'select * from public.orders where user_id = $1 order by created_at desc',
+    [userId]
+  );
+  return attachOrderItems(orders, productShape);
+}
+
+// Every order, newest first, for the admin list (optional status filter and
+// row limit), with items and the brief product shape the panel shows.
+async function listAllOrders({ status, limit } = {}) {
+  const params = [];
+  let sql = 'select * from public.orders';
+  if (typeof status === 'string' && status.trim()) {
+    params.push(status.trim());
+    sql += ` where status = $${params.length}`;
+  }
+  sql += ' order by created_at desc';
+  if (Number.isFinite(Number(limit)) && Number(limit) > 0) {
+    params.push(Math.trunc(Number(limit)));
+    sql += ` limit $${params.length}`;
+  }
+  const orders = await db.query(sql, params);
+  return attachOrderItems(orders, PRODUCT_BRIEF);
+}
+
+// The order a payment reference belongs to, for POST /api/payments/verify: the
+// caller's own order, or any order when the caller is an admin (the same rule
+// the orders_select RLS policy enforced when queries ran as the caller).
+async function getOrderForVerify(actor, { orderId, reference }) {
+  const params = [actor.id, Boolean(actor.isAdmin)];
+  let sql = `select id, total, currency, status, payment_status, payment_references, paid_at
+               from public.orders
+              where (user_id = $1 or $2::boolean)`;
+  if (orderId) {
+    params.push(orderId);
+    sql += ` and id = $${params.length}`;
+  } else {
+    params.push(reference);
+    sql += ` and payment_references @> array[$${params.length}::text]`;
+  }
+  sql += ' limit 1';
+  const rows = await db.query(sql, params);
+  return rows[0] || null;
+}
+
+module.exports = {
+  createOrder,
+  setOrderStatus,
+  expireUnpaidOrders,
+  listOrdersForUser,
+  listAllOrders,
+  getOrderForVerify,
+  attachOrderItems,
+  PRODUCT_BRIEF,
+  PRODUCT_FULL
+};
+

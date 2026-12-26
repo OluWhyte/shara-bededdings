@@ -229,9 +229,46 @@ export type Order = {
   delivery_address: Record<string, unknown> | null;
   billing_address: Record<string, unknown> | null;
   payment_method: string | null;
+  /** Every Paystack reference minted for this order; the newest one is last. */
+  payment_references?: string[] | null;
+  /** Gateway channel that settled the order (card, bank_transfer, ussd…). */
+  payment_channel?: string | null;
+  /** Amount the gateway reported at settlement, stamped by mark_order_paid(). */
+  payment_amount?: number | string | null;
+  payment_gateway_response?: string | null;
+  paid_at?: string | null;
   notes: string | null;
   created_at: string;
   order_items?: OrderItem[];
+};
+
+/** Latest payment reference minted for an order, or null before checkout starts. */
+export function latestPaymentReference(order: Pick<Order, 'payment_references'>): string | null {
+  const references = order.payment_references ?? [];
+  return references.length > 0 ? references[references.length - 1] : null;
+}
+
+/** Response from POST /api/orders/:id/pay: where to send the shopper to pay. */
+export type PaymentInit = {
+  success: boolean;
+  order_id: string;
+  reference: string;
+  amount: number | string;
+  amount_cents: number;
+  currency: CurrencyCode;
+  /** Paystack hosted checkout URL. Never build this URL in the browser. */
+  authorization_url: string;
+};
+
+/** Response from POST /api/payments/verify (and the webhook settles the same way). */
+export type PaymentVerification = {
+  status: 'paid' | 'pending' | 'failed';
+  order_id: string;
+  total?: number | string;
+  currency?: CurrencyCode;
+  paid_at?: string | null;
+  /** Set when the payment is still pending, failed or could not be matched. */
+  error?: string;
 };
 
 export type SavedAddress = {
@@ -403,6 +440,34 @@ export async function apiFetch<T>(
   }
 
   return body as T;
+}
+
+/** Shape of `useAuth().authedFetch`, so payment helpers can take it as an argument. */
+export type AuthedFetch = <T>(path: string, init?: RequestInit) => Promise<T>;
+
+/**
+ * Begins (or restarts) hosted checkout for one of the caller's own orders. The
+ * API mints the payment reference and returns Paystack's checkout URL together
+ * with the amount it will charge, so nothing here is trusted with a price.
+ * Answers 503 (ApiError status 503) while Paystack is not configured yet.
+ */
+export function startOrderPayment(authedFetch: AuthedFetch, orderId: string): Promise<PaymentInit> {
+  return authedFetch<PaymentInit>(`/api/orders/${orderId}/pay`, { method: 'POST' });
+}
+
+/**
+ * Asks the API to confirm with Paystack that a reference has really been paid.
+ * Called when the shopper returns to /orders?reference=…; the webhook is the
+ * other, server-side way in. Idempotent, so calling it twice is harmless.
+ */
+export function verifyPaymentReference(
+  authedFetch: AuthedFetch,
+  reference: string
+): Promise<PaymentVerification> {
+  return authedFetch<PaymentVerification>('/api/payments/verify', {
+    method: 'POST',
+    body: JSON.stringify({ reference })
+  });
 }
 
 export function toNumber(value: number | string | null | undefined): number {

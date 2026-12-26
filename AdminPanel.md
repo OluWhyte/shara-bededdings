@@ -31,7 +31,17 @@ The admin functionality has two layers:
     be left blank, and blank fields are simply not shown on the storefront. The
     product list still has a **Show on homepage** checkbox on every row.
   - **`/admin/orders`** — order status and payment status updates, including the
-    delivery fee captured with each order.
+    delivery fee captured with each order. Orders settled by Paystack show the
+    paid timestamp, the channel (`card`, `bank_transfer`, `ussd`…), the payment
+    reference and Paystack's gateway response. A settled order already shows
+    `payment_status = 'paid'` because the API set it from Paystack's verify
+    response; the admin form can still correct a status by hand. A payment
+    Paystack confirmed but that does not match the order total is never marked
+    paid — it shows as `payment_status = 'failed'` with a gateway response such
+    as "Gateway confirmed NGN 1.00 for SB-…, but the order total is NGN 5000.00 -
+    the order was not marked paid. Reconcile or refund by hand.", so the money
+    can be reconciled instead of disappearing. Setting an order to `cancelled`
+    puts its stock back automatically (exactly once).
   - **`/admin/users`** — every account (email, name, phone, role, email
     verification, sign-up date, last sign-in, order count), searchable by email,
     name or phone. **View details** opens one account: profile editor (name,
@@ -223,20 +233,30 @@ Optional `?status=` and `?limit=`.
 `cancelled`. `payment_status` must be one of `pending`, `paid`, `failed`,
 `refunded`. `notes` is free text. Anything else → `400`.
 
+Moving an order **into** `cancelled` returns the units it reserved to
+`products.stock_quantity` in the same transaction (`orders.setOrderStatus()` in
+`orders.js`), exactly once and only when the order reserved stock in the first
+place (`orders.stock_reserved`, set by `orders.createOrder()`).
+Seeded/legacy orders are therefore never restocked, and re-cancelling or
+un-cancelling an order never moves stock twice. The same restock path is used by
+`orders.expireUnpaidOrders()` — the sweep that ends abandoned checkouts after
+the payment window (`ORDER_PAYMENT_WINDOW_MINUTES`, default 120, floor 60).
+
 Customers cannot call this route (`403`), and RLS blocks a direct
 `PATCH /rest/v1/orders` from the order's own owner. Customers also cannot insert
 orders directly: `INSERT` is revoked and the only write path is
-`public.create_order()`.
+`orders.createOrder()`. There are no database triggers or stored procedures any
+more — every operation runs in the API inside one Postgres transaction.
 
 ## Users
 
 Account listings come from `auth.users`, which is not exposed through
-PostgREST, so the email / role / sign-in columns are read through two
-`SECURITY DEFINER` functions in `supabase/policies.sql` section 15
-(`public.admin_list_users` and `public.admin_set_user_role`). Both check
-`public.is_admin()` themselves and are executable only by `authenticated`
-(revoked from `public` and `anon`), so a signed-in non-admin calling them
-through PostgREST gets an error instead of data.
+PostgREST. The API reads those columns with its own database role (`app_api`,
+`select on auth.users`), and role changes go through the narrow updatable view
+`public.account_roles` (`id`, `email`, `raw_app_meta_data`) — see `accounts.js`
+and `schema.sql`. Every route below is behind `requireAdmin`, which checks the
+signed `app_metadata.role` claim before any query runs; the view itself is
+revoked from `anon` and `authenticated`.
 
 ### `GET /api/admin/users`
 
@@ -289,8 +309,9 @@ expires.
 
 Delivery fees and free-delivery thresholds are stored per currency in the
 `store_settings` singleton row. Customers read them without a token for cart and
-checkout totals; the database functions (`order_delivery_fee`, `order_totals`
-and `create_order`) apply the same rules, and each order snapshots its fee.
+checkout totals; the same rules (`order-rules.js`: `deliveryFee`, `orderTotals`)
+are what `cart.cartTotals()` and `orders.createOrder()` apply, and each order
+snapshots its fee.
 
 ### `GET /api/delivery-settings`
 
@@ -365,13 +386,19 @@ with a safe message:
 | `401` | no or invalid access token |
 | `403` | valid token but not an admin |
 | `404` | product / order / image / cart item not found |
-| `409` | unique constraint (slug/SKU), or a stock/availability rule from `create_order()` |
+| `409` | unique constraint (slug/SKU), or a stock/availability rule from `orders.createOrder()` |
 | `413` | image over 4 MB, or request body over the parser limit |
 
 ## Known gaps
 
-1. No payment provider is wired up; orders are created with
-   `payment_status = 'pending'` and updated here.
+1. Online payment (Paystack hosted checkout) depends on `PAYSTACK_SECRET_KEY`
+   (`DATABASE_URL` has been set on the API project since 2026-12-25); while the
+   key is unset, `/api/orders/:id/pay` answers 503 and no order can be paid, so
+   there is nothing to update here until it is set. Unpaid orders left behind by an
+   abandoned checkout cancel themselves after `ORDER_PAYMENT_WINDOW_MINUTES`
+   (default 120) and their stock is released; there is no admin button for that
+   sweep — it runs on the next order/payment request and once a day through
+   `GET /api/cron/expire-orders` (Vercel Cron, `0 3 * * *` UTC on the Hobby plan).
 2. No bulk import / CSV upload.
 3. Account deletion and password resets are not exposed in the panel — use the
    Supabase dashboard or `scripts/promote-admin.sh` for those.

@@ -7,14 +7,21 @@
 --                   Public catalogue reads include the store delivery fee.
 --   admin           ADMIN privilege: full write on the catalogue and orders.
 --                   Identified by the signed JWT claim app_metadata.role.
+--   app_api         The API service's own login role (supabase/api_role.sql).
+--                   The Express API owns every operation and runs it in one
+--                   Postgres transaction over DATABASE_URL (db.js); this role
+--                   is what that connection authenticates as. See section 16.
 --
--- Two rules make this airtight:
---   1. Nothing in the request path uses service_role, so no query ever
---      bypasses RLS. Every API call runs as the caller's own JWT.
+-- Two rules make the public surface airtight:
+--   1. No service_role key exists anywhere. The publishable key the storefront
+--      holds only ever reaches the anon and authenticated policies below.
 --   2. is_admin() reads auth.jwt(), not a table. A SECURITY DEFINER lookup on
 --      profiles would recurse (policies on profiles -> select profiles) and
 --      would be an RLS bypass. The JWT claim is signed by Supabase Auth, so a
 --      user cannot forge or self-assign it.
+--
+-- There are no triggers and no stored procedures in this database: business
+-- logic lives in the API service (see schema.sql's header and db.js).
 --
 -- Idempotent: safe to re-run.
 -- ---------------------------------------------------------------------------
@@ -176,11 +183,11 @@ create policy orders_select on public.orders
   for select to authenticated
   using (user_id = auth.uid() or public.is_admin());
 
--- Direct INSERT is deliberately NOT allowed. Orders are written only through
--- public.create_order() (security definer), which recomputes totals from the
--- products table, validates and decrements stock, and clears the cart in one
--- transaction. Without this a signed-in user could POST straight to
--- /rest/v1/orders with status 'delivered', payment_status 'paid' and total 0.
+-- Direct INSERT is deliberately NOT allowed. Orders are written only by the API
+-- (orders.createOrder), which recomputes totals from the products table,
+-- validates and decrements stock, and clears the cart in one transaction.
+-- Without this a signed-in user could POST straight to /rest/v1/orders with
+-- status 'delivered', payment_status 'paid' and total 0.
 drop policy if exists orders_insert on public.orders;
 revoke insert on public.orders from anon, authenticated;
 
@@ -210,7 +217,8 @@ create policy order_items_select on public.order_items
     )
   );
 
--- Same rule as orders: line items are created only by public.create_order().
+-- Same rule as orders: line items are created only by the API
+-- (orders.createOrder).
 drop policy if exists order_items_insert on public.order_items;
 revoke insert on public.order_items from anon, authenticated;
 
@@ -229,24 +237,17 @@ create policy reviews_read on public.reviews
   for select to anon, authenticated
   using (true);
 
--- verified_purchase and reviewer_name are overwritten by the
--- trg_reviews_server_fields trigger (schema.sql), so the values a client sends
--- for them are ignored - a user cannot award themselves "Verified purchase".
+-- verified_purchase and reviewer_name are server-derived: reviews.createReview()
+-- in the API sets the badge from a delivered order and the name from the
+-- reviewer's profile. The old trg_reviews_server_fields trigger enforced that
+-- for direct PostgREST writes too; with no triggers left, direct writes are
+-- closed instead - a signed-in user must not be able to POST /rest/v1/reviews
+-- with verified_purchase: true. Reviews are written only by the API (app_api,
+-- section 15).
 drop policy if exists reviews_insert_own on public.reviews;
-create policy reviews_insert_own on public.reviews
-  for insert to authenticated
-  with check (user_id = auth.uid());
-
 drop policy if exists reviews_update_own on public.reviews;
-create policy reviews_update_own on public.reviews
-  for update to authenticated
-  using (user_id = auth.uid() or public.is_admin())
-  with check (user_id = auth.uid() or public.is_admin());
-
 drop policy if exists reviews_delete_own on public.reviews;
-create policy reviews_delete_own on public.reviews
-  for delete to authenticated
-  using (user_id = auth.uid() or public.is_admin());
+revoke insert, update, delete on public.reviews from anon, authenticated;
 
 -- 9. size_guide -------------------------------------------------------------
 alter table public.size_guide enable row level security;
@@ -331,130 +332,106 @@ create policy store_settings_admin_write on public.store_settings
   using (public.is_admin())
   with check (public.is_admin());
 
--- 14. order functions ---------------------------------------------------------
--- create_order() is SECURITY DEFINER, which is the one deliberate exception to
--- "every query runs as the caller": it is the single write path into orders and
--- order_items now that direct INSERT is revoked. It takes the customer from
--- auth.uid(), never from an argument, and ignores client-supplied totals,
--- status and payment_status. Only signed-in callers may execute it.
-revoke all on function public.create_order(jsonb, jsonb, jsonb, text, text, text, text) from public, anon;
-grant execute on function public.create_order(jsonb, jsonb, jsonb, text, text, text, text) to authenticated;
+-- 14. Functions that moved into the API service --------------------------------
+-- The order, payment and admin user functions that used to live here (and in
+-- schema.sql) are JavaScript in the API now, each one a Postgres transaction:
+--   order-rules.js   deliveryFee(), orderTotals()
+--   orders.js        createOrder(), setOrderStatus() (+ restock),
+--                    expireUnpaidOrders()
+--   payment-ops.js   beginPayment(), recordPaymentCheckout(),
+--                    settleOrderPaid(), settleOrderFailed()
+--   accounts.js      ensureProfile(), listUsers(), setUserRole()
+-- Drop them from databases created before that change (schema.sql drops them
+-- too: both files are idempotent). is_admin() above stays - it is the predicate
+-- the RLS policies call, not an operation.
+drop function if exists public.create_order(jsonb, jsonb, jsonb, text, text, text, text);
+drop function if exists public.order_totals(numeric, text);
+drop function if exists public.order_totals(numeric);
+drop function if exists public.order_delivery_fee(numeric, text);
+drop function if exists public.begin_payment(uuid);
+drop function if exists public.mark_order_paid(text, bigint, text, text, text, timestamptz);
+drop function if exists public.mark_payment_failed(text, text, text);
+drop function if exists public.expire_unpaid_orders(int);
+drop function if exists public.record_payment_checkout(uuid, text, text);
+drop function if exists public.admin_list_users(text, uuid);
+drop function if exists public.admin_set_user_role(uuid, text);
 
-revoke all on function public.order_totals(numeric, text) from public, anon;
-grant execute on function public.order_totals(numeric, text) to authenticated;
-
-revoke all on function public.order_delivery_fee(numeric, text) from public, anon;
-grant execute on function public.order_delivery_fee(numeric, text) to authenticated;
-
--- 15. admin user directory -----------------------------------------------------
--- The admin panel shows emails, account status and the app_metadata role, all
--- of which live in auth.users where PostgREST cannot reach. The API keeps its
--- "no service_role key" rule, so these two SECURITY DEFINER helpers are the
--- only window into auth.users. Both check public.is_admin() (the signed JWT
--- claim) themselves and are executable by authenticated only, so a non-admin
--- gets zero rows / insufficient_privilege instead of another account's data.
--- Arguments are bound RPC parameters, never concatenated into SQL; the search
--- term is matched with position() so `%` and `_` are literal characters.
-create or replace function public.admin_list_users(
-  p_search text default null,
-  p_user_id uuid default null
-)
-returns table (
-  id uuid,
-  email text,
-  role text,
-  email_confirmed boolean,
-  created_at timestamptz,
-  last_sign_in_at timestamptz,
-  first_name text,
-  last_name text,
-  full_name text,
-  phone text,
-  address jsonb,
-  order_count bigint,
-  last_order_at timestamptz
-)
-language sql
-stable
-security definer
-set search_path = public
-as $$
-  select
-    u.id,
-    u.email::text as email,
-    coalesce(nullif(u.raw_app_meta_data ->> 'role', ''), 'customer') as role,
-    (u.email_confirmed_at is not null) as email_confirmed,
-    u.created_at,
-    u.last_sign_in_at,
-    coalesce(p.first_name, '') as first_name,
-    coalesce(p.last_name, '') as last_name,
-    coalesce(p.full_name, '') as full_name,
-    p.phone,
-    p.address,
-    coalesce(o.order_count, 0) as order_count,
-    o.last_order_at
-  from auth.users u
-  left join public.profiles p on p.id = u.id
-  left join lateral (
-    select count(*) as order_count, max(ord.created_at) as last_order_at
-    from public.orders ord
-    where ord.user_id = u.id
-  ) o on true
-  where public.is_admin()
-    and (p_user_id is null or u.id = p_user_id)
-    and (
-      nullif(btrim(coalesce(p_search, '')), '') is null
-      or position(
-        lower(btrim(p_search)) in lower(
-          coalesce(u.email, '') || ' ' ||
-          coalesce(p.full_name, '') || ' ' ||
-          coalesce(p.phone, '')
-        )
-      ) > 0
-    )
-  order by u.created_at desc;
-$$;
-
-revoke all on function public.admin_list_users(text, uuid) from public, anon;
-grant execute on function public.admin_list_users(text, uuid) to authenticated;
-
--- Role changes write app_metadata, which is what public.is_admin() reads.
--- Only an admin may call this, and an admin cannot demote themselves (the last
--- admin could otherwise lock everyone out of the panel). Returns null when the
--- id does not exist so the API can answer 404. The new role reaches the user's
--- token on their next sign-in; a session already open keeps the old claim.
-create or replace function public.admin_set_user_role(p_user_id uuid, p_role text)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_role text := lower(btrim(coalesce(p_role, '')));
-  v_email text;
+-- payment_service (the old supabase/payment_role.sql) was the restricted login
+-- for the two settlement functions only. The API now connects as app_api
+-- (section 15) and settles inside its own transaction, so the role is retired.
+do $$
 begin
-  if not public.is_admin() then
-    raise exception 'Administrator privileges required' using errcode = '42501';
+  if exists (select 1 from pg_roles where rolname = 'payment_service') then
+    -- First take the login away and strip everything it could reach; the role
+    -- itself can be dropped afterwards when the executing role is allowed to.
+    begin
+      execute 'alter role payment_service nologin';
+    exception when others then
+      raise notice 'Could not disable payment_service login: %', sqlerrm;
+    end;
+    begin
+      execute 'revoke all on schema public from payment_service';
+      execute 'drop owned by payment_service';
+      execute 'drop role payment_service';
+    exception when others then
+      raise notice 'payment_service could not be dropped (%); it can no longer log in and holds no privileges - drop it from the dashboard when convenient.', sqlerrm;
+    end;
   end if;
-  if v_role not in ('admin', 'customer') then
-    raise exception 'role must be admin or customer' using errcode = 'P0001';
-  end if;
-  if p_user_id = auth.uid() and v_role <> 'admin' then
-    raise exception 'You cannot remove your own admin role.' using errcode = 'P0001';
+end $$;
+
+-- 15. app_api - the API service's own login role --------------------------------
+-- supabase/api_role.sql creates the role; this section grants it exactly what
+-- the API uses and gives it RLS policies.
+--
+-- The API owns every operation: it connects with pg as app_api over DATABASE_URL
+-- and runs each operation inside BEGIN ... COMMIT (db.js), so a failure half way
+-- rolls the whole thing back - all in, or nothing. RLS still applies to app_api
+-- (the role is not a table owner and cannot bypass it); the policies below allow
+-- it every row because authorization is decided by the API (requireAuth /
+-- requireAdmin and the operations themselves). The anon and authenticated
+-- policies in sections 1-13 are what protect the publishable key the storefront
+-- holds.
+--
+-- Everything here is skipped with a notice on a database where
+-- supabase/api_role.sql has not been run yet - run api_role.sql, then re-run
+-- this file.
+do $$
+begin
+  if not exists (select 1 from pg_roles where rolname = 'app_api') then
+    raise notice 'Role app_api does not exist yet - run supabase/api_role.sql, then re-run this file.';
+    return;
   end if;
 
-  update auth.users u
-     set raw_app_meta_data = coalesce(u.raw_app_meta_data, '{}'::jsonb)
-                             || jsonb_build_object('role', v_role)
-   where u.id = p_user_id
-   returning u.email::text into v_email;
+  grant usage on schema public to app_api;
+  grant select, insert, update, delete on all tables in schema public to app_api;
+  grant execute on function public.is_admin() to app_api;
 
-  if v_email is null then
-    return null;
+  -- auth.users is owned by Supabase Auth: app_api may READ it (the admin user
+  -- directory) but cannot be granted UPDATE on it. Role changes go through the
+  -- narrow updatable view public.account_roles (schema.sql), which exposes only
+  -- id, email and raw_app_meta_data and is not reachable from anon or
+  -- authenticated.
+  grant select on auth.users to app_api;
+  grant select, update on public.account_roles to app_api;
+end $$;
+
+do $$
+declare
+  tbl text;
+begin
+  if not exists (select 1 from pg_roles where rolname = 'app_api') then
+    return;
   end if;
-  return jsonb_build_object('id', p_user_id, 'email', v_email, 'role', v_role);
-end;
-$$;
-
-revoke all on function public.admin_set_user_role(uuid, text) from public, anon;
-grant execute on function public.admin_set_user_role(uuid, text) to authenticated;
+  foreach tbl in array array[
+    'profiles', 'categories', 'products', 'product_sections', 'product_images',
+    'cart_items', 'orders', 'order_items', 'reviews', 'size_guide',
+    'material_info', 'landing_page_content', 'store_settings'
+  ]
+  loop
+    execute format('drop policy if exists app_api_access on public.%I', tbl);
+    execute format(
+      'create policy app_api_access on public.%I for all to app_api using (true) with check (true)',
+      tbl
+    );
+  end loop;
+end $$;

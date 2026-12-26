@@ -14,6 +14,7 @@ import SummaryRow from '@/components/ui/SummaryRow';
 import {
   formatPrice,
   notifyCartUpdated,
+  startOrderPayment,
   toNumber,
   type CartItem,
   type CartTotals,
@@ -165,54 +166,41 @@ export default function CheckoutPage() {
       }
 
       // ─────────────────────────────────────────────────────────────────────────
-      // TEMPORARY: Payment gateway not yet connected.
+      // Payment (Paystack hosted checkout).
       //
-      // Instead of redirecting to a payment page, we build a WhatsApp message
-      // containing the full order details so the sales team can manually confirm
-      // payment and arrange delivery.
+      // The order row is already saved. Now ask the API to start hosted checkout
+      // (POST /api/orders/:id/pay): it mints a payment reference and returns
+      // Paystack's checkout URL for exactly the order total. Paystack sends the
+      // shopper back to /orders?reference=…, where the payment is verified
+      // server-side before the order turns 'paid'.
       //
-      // TODO (developer): When a payment provider (Paystack, Flutterwave, etc.)
-      // is integrated, replace this block with a redirect to the payment page,
-      // e.g.:  router.push(`/payment?order=${result.order.id}`)
+      // Payment is the only way an order is completed - there is no manual or
+      // WhatsApp fallback. If hosted checkout cannot be started the order stays
+      // unpaid and the shopper is sent to "Your orders", where "Pay now" retries
+      // it; an order is never confirmed without a verified payment.
       // ─────────────────────────────────────────────────────────────────────────
       const order = result.order;
       const orderRef = order.id.slice(0, 8).toUpperCase();
-      const itemLines = items
-        .map((item) => `  • ${item.products?.name ?? 'Product'} × ${item.quantity} — ${formatPrice(toNumber(item.products?.price ?? 0) * item.quantity)}`)
-        .join('\n');
-      const addressLine = [
-        delivery_address.full_name,
-        delivery_address.line1,
-        delivery_address.line2,
-        delivery_address.city,
-        delivery_address.region,
-        delivery_address.country,
-      ].filter(Boolean).join(', ');
 
-      const message = [
-        `🛒 *New Order — #${orderRef}*`,
-        '',
-        `*Customer:* ${delivery_address.full_name}`,
-        `*Email:* ${user.email ?? '—'}`,
-        `*Phone:* ${(delivery_address.phone ?? phone.trim()) || '—'}`,
-        '',
-        `*Items:*`,
-        itemLines,
-        '',
-        `*Subtotal:* ${formatPrice(totals?.subtotal)}`,
-        `*Delivery:* ${totals && toNumber(totals.delivery_fee) === 0 ? 'Free' : formatPrice(totals?.delivery_fee)}`,
-        `*Total:* ${formatPrice(totals?.total)}`,
-        '',
-        `*Delivery address:* ${addressLine}`,
-        notes.trim() ? `*Notes:* ${notes.trim()}` : '',
-        '',
-        `Please confirm payment to process this order.`,
-      ].filter((line) => line !== undefined && !(line === '' && false)).join('\n');
-
-      const waUrl = `https://wa.me/2349021376882?text=${encodeURIComponent(message)}`;
-      window.open(waUrl, '_blank', 'noopener,noreferrer');
-
-      await router.push(`/orders?placed=${order.id}`);
+      try {
+        const started = await startOrderPayment(authedFetch, order.id);
+        if (started.authorization_url) {
+          // Leave the storefront for Paystack's hosted page. Paystack returns
+          // the shopper to /orders?reference=…, where the payment is verified.
+          window.location.assign(started.authorization_url);
+          return;
+        }
+        throw new Error('The payment page could not be opened. Please try again.');
+      } catch (caught) {
+        // The order exists, so do not let the shopper think checkout failed:
+        // send them to their orders, where "Pay now" retries the payment.
+        const problem =
+          caught instanceof Error ? caught.message : 'The online payment could not be started.';
+        setError(
+          `Your order #${orderRef} is saved but not paid yet: ${problem} Use "Pay now" on your orders page to try again.`
+        );
+        await router.push(`/orders?placed=${order.id}`);
+      }
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : 'Could not place your order.';
       await load();
@@ -369,7 +357,9 @@ export default function CheckoutPage() {
               {submitting ? 'Placing order…' : 'Place order'}
             </Button>
             <p className="text-xs text-faint">
-              After placing your order you will be taken to WhatsApp to confirm payment with our team. We will arrange delivery once payment is confirmed.
+              After placing your order you will be taken to our secure Paystack checkout to pay by
+              card, bank transfer or USSD, then brought back to your orders to confirm it. Your
+              order is only confirmed once that payment succeeds.
               {freeDeliveryThreshold !== null && freeDeliveryThreshold > 0
                 ? ` Free delivery on orders of ${formatPrice(freeDeliveryThreshold, orderCurrency)} or more.`
                 : ''}

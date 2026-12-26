@@ -72,54 +72,93 @@ AffordableComfort (affordablecomfort.ng)
 13. **store_settings** - Singleton delivery fee and free-delivery threshold per currency (`NGN`/`USD`), editable at `/admin/delivery`
 
 **Key Features:**
-- RLS enforced on every table (see `supabase/policies.sql`)
+- **API-owned operations**: the database has no triggers and no stored
+  procedures. Every operation is one function in the service layer that runs
+  inside one Postgres transaction (`db.js` + `orders.js`, `payment-ops.js`,
+  `catalog.js`, `cart.js`, `accounts.js`, `reviews.js`) — all in, or nothing
+- RLS enforced on every table (see `supabase/policies.sql`), which is what keeps
+  the publishable key on the storefront harmless
 - Category-based product filtering and search
 - Size guide and material care data
 - Review system whose "verified purchase" badge is derived from delivered orders
-- Atomic order creation via `public.create_order()`: pricing, stock check and
+  by the API when the review is written
+- Atomic order creation (`orders.createOrder`): pricing, stock check and
   decrement, order/item writes and cart clear in one transaction
-- Admin user directory via two `SECURITY DEFINER` helpers,
-  `public.admin_list_users()` and `public.admin_set_user_role()`, both gated by
-  `public.is_admin()` — the API never holds a service-role key, so this is the
-  only way it reads `auth.users`
+- Admin user directory read from `auth.users` by the API's own database role
+  (`app_api`); role changes go through the narrow `account_roles` view
 - JSON columns for flexible options (selected_options, colour variants)
 
 ## Security Model
 
-The API holds **no secrets and no privileged database key**. Each request builds
-a Supabase client carrying the caller's own JWT, so PostgREST executes it as
-that user and Row Level Security decides every row. There is exactly one
-deliberate exception: the `public.create_order()` SQL function is
-`security definer`, because it is the only write path into `orders` and
-`order_items` now that direct `INSERT` on both tables is revoked. It takes the
-customer from `auth.uid()` (never an argument), ignores any client-supplied
-totals/status/payment_status, and only `authenticated` may execute it.
+**The API service owns every operation.** The database holds data definitions
+only — tables, constraints, indexes and RLS policies. There are no triggers and
+no stored procedures. Each operation (creating an order, reserving and restoring
+stock, the payment state machine, the abandoned-checkout sweep, profile
+creation, review badges, `updated_at` timestamps) is a function in the API that
+runs inside one Postgres transaction, so it either completes in full or changes
+nothing.
+
+The API connects to Postgres as its own login role, `app_api`
+(`supabase/api_role.sql`) over `DATABASE_URL`. That role is not a table owner and
+cannot bypass RLS; the policies grant it the tables the API serves. The
+publishable key held by the storefront still only ever reaches the `anon` and
+`authenticated` policies, so on its own it remains harmless.
 
 | Identity | Established by | Can do |
 |---|---|---|
 | `anon` | publishable key, no token | read the public catalogue only |
-| user | `Authorization: Bearer <user JWT>` | own profile, own cart, own orders (via `create_order`), own reviews |
-| admin | same JWT with `app_metadata.role = "admin"` | write the catalogue, all orders, storage uploads |
+| `authenticated` | user JWT (PostgREST) | own profile, own cart, read own orders and reviews |
+| `admin` | same JWT with `app_metadata.role = "admin"` | write the catalogue, all orders, storage uploads |
+| `app_api` | `DATABASE_URL` (server-side only) | the API's own operations |
 
 - `SUPABASE_SERVICE_ROLE_KEY` is **not used anywhere** — not in `.env`, not in
-  code. There is no key to leak that would bypass RLS.
+  code.
+- **`DATABASE_URL` is a server-side secret with the API's authority.** Never put
+  it in `frontend/`, never give it a `NEXT_PUBLIC_` prefix, never log it. A
+  leaked `DATABASE_URL` is equivalent to the API's own access — the deliberate
+  trade-off of moving every operation into the service.
 - Admin rights come from a JWT claim signed by Supabase Auth, so a user cannot
   self-promote. To create an admin, see
   [SUPABASE_SETUP.md](./SUPABASE_SETUP.md#creating-an-admin).
 - Public review reads use a denormalised `reviews.reviewer_name`, so the
   `profiles` table (names + phone numbers) is never exposed to anonymous
-  visitors. A trigger also overwrites `reviewer_name` and `verified_purchase` on
-  every review write, so a customer cannot award themselves the badge.
+  visitors. `reviews.createReview()` derives `reviewer_name` and
+  `verified_purchase` server-side (the badge from a delivered order), and direct
+  writes to `reviews` from PostgREST are revoked.
 - Orders cannot be forged: `INSERT` on `orders`/`order_items` is revoked from
-  `anon` and `authenticated`, and `create_order()` prices every line from the
-  `products` table, applies the database's own delivery/tax rules, locks and
-  decrements stock, and clears the cart in one transaction. Tax and the delivery
-  fee are never read from the request body, and each order keeps the fee that
-  applied when it was placed.
+  `anon` and `authenticated`, and `orders.createOrder()` prices every line from
+  the `products` table, applies the store's own delivery/tax rules
+  (`order-rules.js`), locks and decrements stock, and clears the cart in one
+  transaction. Totals are never read from the request body, and each order keeps
+  the fee that applied when it was placed.
+- Online payments never trust the browser: the price comes from the order row,
+  the reference is minted server-side with 96 random bits, and an order turns
+  `paid` only after Paystack's verify response says `success` *and* its amount
+  and currency match the order exactly. `paymentOps.settleOrderPaid()` re-checks
+  the reference, the amount against `orders.total` x100 and the currency against
+  the order row inside its transaction, and leaves an already-paid order
+  untouched.
+- Only one checkout is ever live per order: `paymentOps.beginPayment()` hands
+  back a reference minted in the last 30 minutes (`in_progress`) instead of
+  minting a second payable one, so two tabs cannot be charged twice. A
+  gateway-confirmed payment whose amount or currency does not match the order is
+  refused *and recorded* on the order (`payment_status = 'failed'` plus the
+  mismatch as `payment_gateway_response`), so it can be reconciled by hand and
+  is never silently dropped.
+- Stock is never held for ever: `orders.createOrder()` flags
+  `orders.stock_reserved`; cancelling the order — the admin status change in
+  `orders.setOrderStatus()` or the `orders.expireUnpaidOrders()` sweep — gives
+  the units back in the same transaction that clears the flag, so it happens
+  exactly once and seeded/legacy rows are never restocked. The sweep runs after
+  the payment window (`ORDER_PAYMENT_WINDOW_MINUTES`, default 120, floor 60).
+  It runs lazily on checkout/payment requests and, so stock is returned even when
+  nobody is shopping, on a schedule: `GET /api/cron/expire-orders`, called by
+  Vercel Cron (see "Scheduled sweep" below).
 
 ## Custom Backend API (server.js)
 
-**32 API Endpoints.** The Access column shows `public`, `signed-in` or `admin`.
+**36 API Endpoints.** The Access column shows `public`, `signed-in`, `admin` or
+`cron` (Vercel Cron only).
 
 | Endpoint | Auth | Description |
 |----------|------|-------------|
@@ -135,13 +174,17 @@ totals/status/payment_status, and only `authenticated` may execute it.
 | `GET /api/me` | `signed-in` | Current user + role + profile |
 | `PUT /api/me` | `signed-in` | Update own `first_name` / `last_name` / `phone` |
 | `GET /api/cart` | `signed-in` | Own cart |
-| `GET /api/cart/totals` | `signed-in` | Delivery/tax quote for the cart (same rules `create_order` uses) |
+| `GET /api/cart/totals` | `signed-in` | Delivery/tax quote for the cart (same rules `orders.createOrder` uses) |
 | `POST /api/cart` | `signed-in` | Add item (merges per user + product) |
 | `PATCH /api/cart/:item_id` | `signed-in` | Set quantity |
 | `DELETE /api/cart/:item_id` | `signed-in` | Remove item |
-| `POST /api/orders` | `signed-in` | Create order atomically via `create_order` (server prices, stock, totals) |
+| `POST /api/orders` | `signed-in` | Create order atomically via `orders.createOrder` (server prices, stock, totals) |
 | `GET /api/orders` | `signed-in` | Own order history |
 | `GET /api/orders/:userId` | `signed-in` | Own orders (admin: anyone's) |
+| `POST /api/orders/:id/pay` | `signed-in` | Start, resume or restart Paystack hosted checkout for an own order; returns `authorization_url`, `reference`, `amount_cents`, `currency` (`resumed: true` when the still-open checkout is handed back). `409 PAYMENT_IN_PROGRESS` / `ORDER_ALREADY_PAID` / `PAYMENT_MISMATCH` / `ORDER_CANCELLED`; `503 PAYMENTS_NOT_CONFIGURED` while Paystack env is unset |
+| `POST /api/payments/verify` | `signed-in` | Confirm a `reference` with Paystack for an own order and settle it (`paid`/`failed`). Idempotent; safe after the webhook already ran |
+| `POST /api/payments/webhook` | `public` | Paystack webhook. HMAC-SHA512 signature verified over the raw body, then the transaction is re-verified with Paystack before anything is written |
+| `GET /api/cron/expire-orders` | `cron` | Scheduled abandoned-checkout sweep (`orders.expireUnpaidOrders()`). Called by Vercel Cron only — needs `Authorization: Bearer <CRON_SECRET>`, anything else is `401` (`CRON_UNAUTHORIZED`, or `CRON_NOT_CONFIGURED` when the variable is unset). Returns `{ success, status, expired, minutes }` |
 | `GET /api/products/:productId/review-eligibility` | `signed-in` | `{ can_review, has_open_order }` for the product page's review form |
 | `POST /api/reviews` | `signed-in` | Submit a review (requires a delivered order for that product) |
 
@@ -191,12 +234,193 @@ displayed photo when a shopper clicks a colour.
 - Product colour palettes: clicking a swatch swaps the card/detail photo to its tagged image
 - Shopping cart (persistent via Supabase)
 - Atomic checkout with stock decrement and order history
-- Payment status tracking (no payment provider wired yet — orders start as
-  `pending`, admin updates them)
+- Online payment via Paystack hosted checkout: the order is saved first, then
+  the shopper is sent to Paystack, and the order turns `paid` only after the
+  gateway is verified server-side (return page or webhook). Payment is the only
+  way an order is completed - there is no WhatsApp/offline fallback; while the
+  Paystack env is unset the storefront cannot take payment at all
 - Purchase-gated reviews with a server-derived verified-purchase badge: the review form only appears for customers whose order for the item has been delivered, and `POST /api/reviews` rejects anyone else with `403`
 - Size guides and material care info
 - Admin-editable landing page (hero video/image + copy, banner, headings, video CTA)
 - Admin-editable delivery fee and optional free-delivery threshold per currency (`/admin/delivery`)
+
+## Online payments (Paystack)
+
+Checkout saves the order first, then asks the API to start **Paystack hosted
+checkout**. The shopper pays on Paystack's page and comes back to
+`/orders?reference=…`; the order only turns `paid` once the gateway has been
+verified server-side. Nothing about the price or the payment status is ever
+taken from the browser.
+
+The flow, in three steps:
+
+1. `POST /api/orders/:id/pay` → `paymentOps.beginPayment()` mints a fresh
+   reference (`SB-<order-id prefix>-<24 hex>`) and returns the amount, currency
+   and email straight from the order row; the API then initialises Paystack's
+   hosted checkout for exactly that amount and returns `authorization_url`.
+2. The shopper pays and is sent back to `/orders?reference=…`, or Paystack
+   calls `POST /api/payments/webhook`.
+3. `POST /api/payments/verify` (from the return page) or the webhook asks
+   Paystack what really happened, and only `paymentOps.settleOrderPaid()` can
+   make the order `paid`. It runs in one transaction that re-checks the
+   reference, the amount against `orders.total` x100 and the currency against
+   the order row, and leaves an already-paid order untouched.
+
+Every reference ever minted for an order is kept in `orders.payment_references`,
+so a payment that lands on an older reference still settles the order. The
+return page and the webhook can both run; settlement is idempotent.
+
+**One live checkout per order.** `paymentOps.beginPayment()` answers `in_progress`
+when a reference was minted less than 30 minutes ago, so a second tab or a
+double-click cannot open a second payable checkout for the same order. `POST
+/api/orders/:id/pay` then asks Paystack what became of that reference:
+
+- paid → settled; answers `409 ORDER_ALREADY_PAID` (or `ORDER_CANCELLED`);
+- dead (`failed` / `abandoned` / `reversed`) → recorded as failed, a fresh
+  checkout is minted and returned;
+- still open → the same Paystack page is handed back (`resumed: true`), and if
+  no page was ever recorded (the tab was closed mid-initialise) the API answers
+  `409 PAYMENT_IN_PROGRESS` rather than charging the order twice.
+
+`paymentOps.recordPaymentCheckout()` stores that page — owner/admin only, the
+current reference only, and only `https://checkout.paystack.com/...` URLs.
+
+**Mismatches are recorded, not dropped.** When Paystack reports `success` with an
+amount or currency that differs from the order total, the order is *not* marked
+paid: `paymentOps.settleOrderFailed()` sets `payment_status = 'failed'` and
+writes a note such as "Gateway confirmed NGN 1.00 for SB-…, but the order total
+is NGN 5000.00 - the order was not marked paid. Reconcile or refund by hand."
+(`payments.js: mismatchNote`) into `orders.payment_gateway_response`. The verify
+route answers with `rejected: true` and the webhook logs the mismatch; the order
+stays payable so the customer can try again while the admin sees what happened.
+
+**Stock comes back.** `orders.createOrder()` sets `orders.stock_reserved` when it
+decrements stock. Cancelling the order gives the units back in the same
+transaction that clears the flag, so it happens exactly once and only for orders
+that reserved stock (seeded/legacy rows are never restocked):
+
+- `PUT /api/admin/orders/:id/status` with `status: "cancelled"` →
+  `orders.setOrderStatus()` locks the order, sets `cancelled` and
+  `stock_reserved = false`, and adds the units back;
+- the abandoned-checkout sweep `orders.expireUnpaidOrders()` — called
+  best-effort on `POST /api/orders` and `POST /api/orders/:id/pay` — cancels
+  unpaid `stock_reserved` orders older than the payment window
+  (`ORDER_PAYMENT_WINDOW_MINUTES`, default 120, clamped to at least 60) and
+  restocks them the same way;
+- the same sweep on a clock: `GET /api/cron/expire-orders`, called by Vercel
+  Cron.
+
+### Scheduled sweep (Vercel Cron)
+
+`vercel.json` carries a `crons` entry for `/api/cron/expire-orders`, so the sweep
+also runs when no customer is shopping — an abandoned checkout releases its stock
+at the scheduled time instead of waiting for the next visitor. Vercel Cron calls
+the route with `GET` and, when `CRON_SECRET` is set on the API project, adds
+`Authorization: Bearer <CRON_SECRET>`. The route checks that header with a
+constant-time compare and refuses anything else, so strangers cannot trigger
+writes:
+
+- `401 CRON_UNAUTHORIZED` — no/incorrect/badly-shaped `Authorization` header;
+- `401 CRON_NOT_CONFIGURED` — this deployment has no `CRON_SECRET`, so no caller
+  can be accepted (also logged to the function output);
+- `200 { success: true, status, expired, minutes }` — `expired` is how many
+  orders were cancelled and restocked by this run;
+- `503 DB_UNAVAILABLE` / `500` — the sweep hit a database error; non-2xx makes
+  the failure visible in Vercel's cron log.
+
+The route reads nothing from the request; the only side effect is the sweep the
+lazy call sites already run.
+
+**Schedule and plan limits.** The current expression is `0 3 * * *` (03:00 UTC
+≈ 04:00 Lagos, once a day). That is what the Hobby plan allows: Hobby limits
+cron jobs to **once a day**, and a sub-daily expression such as `*/15 * * * *`
+fails the deployment with "Hobby accounts are limited to daily cron jobs". Cron
+jobs exist on every plan — Pro is only needed for the more frequent schedule.
+On Pro, change `schedule` to `*/15 * * * *` in `vercel.json` and redeploy;
+nothing else changes. Crons fire against production deployments only.
+
+### Configuration
+
+| Variable | Where | Purpose |
+|---|---|---|
+| `DATABASE_URL` | root `.env` (Vercel: API project) | Session-pooler string for the API's own role, `app_api` (see below). **Required** — every operation in the API runs over this connection |
+| `DATABASE_CA` | root `.env` (optional) | PEM trust anchor overriding the pinned Supabase root CA |
+| `PAYSTACK_SECRET_KEY` | root `.env` (Vercel: API project) | Paystack secret key (`sk_test_…` first). Server-side only — never `NEXT_PUBLIC_`, never in `frontend/` |
+| `PAYSTACK_CURRENCIES` | root `.env` | Currencies the account may charge, comma separated. Default `NGN` (Paystack settles in its account country's currency) |
+| `PAYSTACK_CHANNELS` | root `.env` | Channels on the hosted page. Default `card,bank_transfer,ussd` |
+| `ORDER_PAYMENT_WINDOW_MINUTES` | root `.env` | Minutes an unpaid order may hold its stock before `orders.expireUnpaidOrders()` cancels it and restocks. Default `120`; values below `60` (and non-numbers) are clamped/ignored |
+| `CRON_SECRET` | root `.env` (Vercel: API project) | Shared secret for `GET /api/cron/expire-orders`. Vercel Cron sends it as `Authorization: Bearer <CRON_SECRET>`; the route answers `401 CRON_NOT_CONFIGURED` while it is unset |
+| `NEXT_PUBLIC_APP_URL` | root `.env` | Storefront origin; Paystack returns the shopper to `<NEXT_PUBLIC_APP_URL>/orders` and appends `?trxref=…&reference=…` itself |
+
+`PAYSTACK_SECRET_KEY` is required for checkout to complete. While it is unset,
+`POST /api/orders/:id/pay` answers `503 PAYMENTS_NOT_CONFIGURED`,
+`POST /api/payments/verify` refuses to run and the webhook ignores events, so no
+order can become `paid`. Checkout never falls back to WhatsApp or a manual path:
+the order stays unpaid on "Your orders" with a "Pay now" button that retries.
+
+### One-time database setup
+
+> **Done for this project on 2026-12-25**: `app_api` + `DATABASE_URL` + the
+> `schema.sql`/`policies.sql` cutover are applied and verified live (see
+> [SUPABASE_SETUP.md](./SUPABASE_SETUP.md) section 15). The steps below are what
+> a fresh project needs.
+
+1. Run `supabase/api_role.sql` with a long random password substituted for
+   `CHANGE-ME-STRONG-PASSWORD`, then re-run `supabase/policies.sql` (its section
+   15 grants `app_api` the API tables, `select on auth.users`, the updatable
+   `account_roles` view and the `app_api_access` RLS policies). `schema.sql`,
+   `seed.sql` and `policies.sql` were already applied to the `shara-bededdings`
+   project; this change also drops the old triggers and functions (the new
+   code does not use them).
+2. Build `DATABASE_URL` from **Project Settings → Database → Connection string
+   → Session pooler**, using that role:
+   `postgresql://app_api.<project-ref>:<password>@aws-1-<region>.pooler.supabase.com:5432/postgres`
+   No `sslmode` is needed: `db.js` pins the **Supabase Root 2021 CA** as the
+   trust anchor and verifies the server certificate and hostname itself (with
+   pg 8.x, `sslmode=require`/`verify-full` fail against Supabase's self-signed
+   chain; `normalizeDatabaseUrl()` strips TLS query params for that reason, and
+   an explicit `sslmode=disable` still opts out for a local database). Set
+   `DATABASE_CA` to a PEM to rotate the CA without a code change.
+3. `payment_service` / `PAYMENTS_DATABASE_URL` are retired: the old settlement
+   role has no login and no privileges any more (policies.sql section 14 tries to
+   drop it and leaves a notice if the executing role is not allowed to).
+4. **Cutover order matters** — `schema.sql` / `policies.sql` drop the old
+   functions the previously deployed API still called. Deploy the new API code
+   first, then run the SQL:
+   1. create the role + password (`api_role.sql` committed, passwords not in
+      git) and set `DATABASE_URL` on the API project;
+   2. deploy the new API build (it does not call any SQL function);
+   3. run `supabase/schema.sql`, `supabase/policies.sql` (drops the triggers and
+      old functions) — the live site keeps working because nothing in the new
+      code path was dropped.
+
+   Executed that way on 2026-12-25: the new build went live at 12:33:46Z and the
+   two SQL files committed at 12:34:12Z (26 s later, one transaction), so the
+   window in which the deployed build could log `permission denied` was under
+   half a minute.
+
+### Webhook
+
+In the Paystack dashboard (test mode first): **Settings → API Keys & Webhooks**:
+
+- **Webhook URL** = `https://<api-domain>/api/payments/webhook` — for this
+  deployment `https://api.affordablecomfort.ng/api/payments/webhook`. The route
+  verifies the `x-paystack-signature` HMAC-SHA512 over the raw body, ignores
+  anything that is not a charge event we recognise, and then re-verifies the
+  transaction with Paystack before settling — so a replayed webhook cannot pay
+  an order twice.
+- **Callback URL** = `https://<storefront-domain>/orders` — for this deployment
+  `https://affordablecomfort.ng/orders`. Only a fallback: every transaction is
+  initialised with its own `callback_url` (`<NEXT_PUBLIC_APP_URL>/orders`), and
+  Paystack appends `?trxref=…&reference=…` when it redirects, which is what
+  `/orders` reads before calling `/api/payments/verify`.
+
+### Test mode
+
+Paystack test card: `4084 0840 8408 4081`, any future expiry, CVV `408`, PIN
+`0000`, OTP `123456`. The Paystack dashboard's test mode also offers
+`test_otp` / bank-transfer and USSD simulations. A test payment settles a real
+order row, so delete the test orders afterwards.
 
 ## Frontend (Next.js)
 
@@ -214,7 +438,7 @@ displayed photo when a shopper clicks a colour.
 | `src/components/ProductColorSwatches.tsx` | Shared colour palette buttons for cards and product detail |
 | `src/lib/productColors.ts` | Colour-variant normalisation and name→swatch fallback colours |
 | `src/pages/cart.tsx` | Cart: quantity changes, remove, server totals, link to checkout |
-| `src/pages/checkout.tsx` | Delivery form pre-filled from the saved address (still editable) → `POST /api/orders` → redirect to order history |
+| `src/pages/checkout.tsx` | Delivery form pre-filled from the saved address (still editable) → `POST /api/orders` → Paystack hosted checkout (an order that cannot be paid stays unpaid on `/orders` with "Pay now") |
 | `src/pages/orders.tsx` | Order history with status, line items, totals and address |
 | `src/pages/admin/login.tsx` | Dedicated admin sign-in (`/admin/login`); rejects non-admin accounts |
 | `src/pages/admin/dashboard.tsx` | Admin overview (`/admin/dashboard`): stats, recent orders, low stock, quick actions |
@@ -624,13 +848,18 @@ All three need the root `.env` (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`) and
 1. Create a project at supabase.com (this app uses `shara-bededdings`, ref
    `dlnnvvnotebhcnhsnqxh`)
 2. Apply, in order:
-   - `supabase/schema.sql` — tables, indexes, triggers, storage bucket, plus
-     `order_delivery_fee`/`order_totals`/`create_order`, `store_settings`, the
-     review trigger and the nullable `order_items.product_id`
+   - `supabase/schema.sql` — tables, indexes, constraints, storage bucket, the
+     `account_roles` view and the drops of the old triggers/functions (no
+     triggers, no stored procedures: the API owns every operation)
    - `supabase/seed.sql` — 7 categories, size guide, material care
-   - `supabase/policies.sql` — **RLS, revokes and function grants; do not skip this**
-3. Get the publishable key from Project Settings → API Keys
-4. Promote your own account to admin (`app_metadata.role = "admin"`) — see
+   - `supabase/api_role.sql` — creates the API's own login role `app_api` (set a
+     real password first)
+   - `supabase/policies.sql` — **RLS, revokes, the `app_api` grants and RLS
+     policies; do not skip this**
+3. Build `DATABASE_URL` for `app_api` from Project Settings → Database →
+   Connection string → Session pooler and set it on the API project
+4. Get the publishable key from Project Settings → API Keys
+5. Promote your own account to admin (`app_metadata.role = "admin"`) — see
    [SUPABASE_SETUP.md](./SUPABASE_SETUP.md#creating-an-admin)
 
 ## Features Ready for AffordableComfort
@@ -650,8 +879,12 @@ Supabase database schema complete
 
 ## Next Steps
 
-1. **Integrate a payment provider** (Stripe Checkout + webhook updating
-   `payment_status`, or a local provider). Orders currently start as `pending`.
+1. **Switch on online payment.** Paystack hosted checkout is wired up end to
+   end and the database side is live (`api_role.sql`, `DATABASE_URL` and the
+   section 15 grants — 2026-12-25); set `PAYSTACK_SECRET_KEY` (test key first),
+   add the webhook URL in the Paystack dashboard, run a test-mode purchase, then
+   swap in the live key. See
+   [Online payments (Paystack)](#online-payments-paystack).
 2. **Replace the `DEV-` placeholder products** with real stock and photos via
    `/admin/dashboard`, remove the `dev.*` test accounts, and finish live email
    setup: custom SMTP plus the OTP templates in `supabase/templates/` (see
@@ -664,8 +897,32 @@ Supabase database schema complete
 
 ## Remaining Known Issues
 
-- No payment provider is integrated yet. Orders are recorded with
-  `payment_status = 'pending'` and the shop updates them from `/admin/dashboard`.
+- Online payment works in code, and `DATABASE_URL` and `PAYSTACK_SECRET_KEY` are
+  both set on the API project; `CRON_SECRET` is set too. What is left is a
+  dashboard task: the Paystack webhook
+  (`https://api.affordablecomfort.ng/api/payments/webhook`) and callback
+  (`https://affordablecomfort.ng/orders`) must be registered in **Live** mode
+  (each Paystack mode keeps its own settings), then one purchase should be run
+  end to end. Without the key `/api/orders/:id/pay` answers 503 and no order can
+  be paid. There is no WhatsApp/offline fallback.
+- Stock is decremented when an order is created and returned when it is
+  cancelled (`orders.setOrderStatus()`) or when an abandoned checkout expires
+  (`orders.expireUnpaidOrders()`, after `ORDER_PAYMENT_WINDOW_MINUTES`). Both run
+  in the same transaction that clears `orders.stock_reserved`, so a reserved
+  order is restocked exactly once. Orders created before that flag existed
+  (`stock_reserved = false`) are never restocked automatically — adjust those by
+  hand. The sweep runs lazily on `POST /api/orders` and `POST /api/orders/:id/pay`
+  and on a schedule through `GET /api/cron/expire-orders` (`crons` in
+  `vercel.json`, guarded by `CRON_SECRET`). The schedule is `0 3 * * *` because
+  the project is on Vercel's Hobby plan, which allows one run per day; stock from
+  an abandoned checkout is therefore released on the next checkout or at ~04:00
+  Lagos, whichever comes first. Raising it to every 15 minutes (`*/15 * * * *`)
+  needs Pro, and while it is daily the storefront's "Sold out" / "Only N left"
+  labels can be stale between runs — the checkout itself is never wrong, because
+  it sweeps before it prices.
+- `DATABASE_URL` carries the API's own data access. There is no service_role key
+  anywhere, but this connection string is now a secret with real authority:
+  server-side only, never in `frontend/`, never logged.
 - Checkout is authenticated-only; there is no guest checkout path.
 - Catalogue and product pages render client-side (no SSR/ISR), so product pages
   are not independently indexable by search engines yet. Titles/meta are set per

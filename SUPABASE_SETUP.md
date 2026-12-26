@@ -29,6 +29,12 @@ There is deliberately **no `service_role` key anywhere**. See
 
 ## What was applied
 
+> Sections 1–14 are the history up to 2026-12-24. **Section 15 (2026-12-25)
+> supersedes every trigger and stored procedure mentioned below**: they were
+> removed from the database and now live in the API service (`db.js`,
+> `orders.js`, `payment-ops.js`, `catalog.js`, `cart.js`, `accounts.js`,
+> `reviews.js`, `order-rules.js`).
+
 1. `supabase/schema.sql` — the 13 tables: `profiles`, `categories`, `products`,
    `product_sections`, `product_images`, `cart_items`, `orders`, `order_items`,
    `size_guide`, `material_info`, `reviews`, `landing_page_content`,
@@ -129,29 +135,152 @@ There is deliberately **no `service_role` key anywhere**. See
     `public`/`anon` with execute granted only to `authenticated`. This is how
     the API reads `auth.users` without a service-role key. The matching UI is
     `/admin/users`.
+14. Online payment — Paystack hosted checkout. **Moved to the API on
+    2026-12-25** (see section 15). The columns it added (`orders.payment_*`,
+    `paid_at`, `stock_reserved` and the GIN index on `payment_references`) are
+    still in `schema.sql`; the SQL functions that used them (`begin_payment`,
+    `record_payment_checkout`, `mark_order_paid`, `mark_payment_failed`,
+    `expire_unpaid_orders`, `restore_stock_on_cancel`) are gone and now live in
+    `payment-ops.js` / `orders.js`.
+
+## 15. Service-owned operations (2026-12-25)
+
+Everything that used to be a trigger or a stored procedure is now one function
+in the API that runs inside a single Postgres transaction. The database keeps
+only tables, constraints, indexes and RLS policies.
+
+Removed from the database (`schema.sql` / `policies.sql` drop them, idempotently):
+
+- triggers `trg_orders_restore_stock`, `trg_reviews_server_fields`,
+  `trg_profiles_updated_at`, `trg_products_updated_at`,
+  `trg_cart_items_updated_at`, `trg_orders_updated_at`,
+  `trg_landing_page_content_updated_at`, `trg_store_settings_updated_at`,
+  `on_auth_user_created`;
+- functions `restore_stock_on_cancel`, `reviews_enforce_server_fields`,
+  `set_updated_at`, `handle_new_user`, `create_order`, `order_totals`,
+  `order_delivery_fee`, `begin_payment`, `record_payment_checkout`,
+  `mark_order_paid`, `mark_payment_failed`, `expire_unpaid_orders`,
+  `admin_list_users`, `admin_set_user_role`;
+- the `payment_service` login (`supabase/payment_role.sql` is deleted; the role
+  is set `NOLOGIN`, stripped, and dropped when the executing role may).
+
+What replaced them, in the repository root:
+
+| Was (database) | Is now (API service) |
+|---|---|
+| `create_order()` | `orders.createOrder()` — locks products, validates, prices with `order-rules.js`, inserts the order + items, decrements stock, clears the cart |
+| `trg_orders_restore_stock` / `restore_stock_on_cancel()` | `orders.setOrderStatus()` cancels + restocks in one transaction; `orders.expireUnpaidOrders()` does the same for the sweep |
+| `expire_unpaid_orders()` | `orders.expireUnpaidOrders(minutes)` (clamped to ≥ 60) |
+| `begin_payment()` | `paymentOps.beginPayment()` |
+| `record_payment_checkout()` | `paymentOps.recordPaymentCheckout()` |
+| `mark_order_paid()` | `paymentOps.settleOrderPaid()` |
+| `mark_payment_failed()` | `paymentOps.settleOrderFailed()` |
+| `order_totals()` / `order_delivery_fee()` | `order-rules.js` (`orderTotals`, `deliveryFee`) — pure, unit-tested |
+| `trg_reviews_server_fields` | `reviews.createReview()` derives `verified_purchase` + `reviewer_name`; direct writes to `reviews` are revoked |
+| `on_auth_user_created` / `handle_new_user()` | `accounts.ensureProfile()` on the user's first authenticated call (`insert … on conflict do nothing`) |
+| `set_updated_at()` triggers | `updated_at = now()` written by every UPDATE in the service modules |
+| `admin_list_users()` / `admin_set_user_role()` | `accounts.listUsers()` (reads `auth.users`) and `accounts.setUserRole()` (updates `public.account_roles`) |
+
+New database objects:
+
+- Role `app_api` (`supabase/api_role.sql`) — the API's own login.
+- `policies.sql` section 15 — `app_api` grants (`select/insert/update/delete` on
+  the public tables, `select on auth.users`, `select, update` on
+  `public.account_roles`, execute on `is_admin()`) plus one `app_api_access`
+  RLS policy per table. Guarded by
+  `if not exists (select 1 from pg_roles where rolname = 'app_api')`, so the
+  file still applies before `api_role.sql` has been run.
+- View `public.account_roles` (`schema.sql`) — `select id, email, raw_app_meta_data
+  from auth.users`, revoked from `public`/`anon`/`authenticated`. It exists
+  because `auth.users` is owned by Supabase Auth and the SQL editor's `postgres`
+  role holds SELECT-with-grant-option there but not UPDATE, so it cannot hand
+  `app_api` an UPDATE grant; the view is owned by `postgres`, and PostgreSQL
+  checks the base table against the view owner. Role changes write through it.
+- `reviews`: `insert, update, delete` revoked from `anon`/`authenticated`. The
+  old trigger enforced the server-derived fields for direct PostgREST writes;
+  with no triggers left, direct writes are closed instead.
+
+### Cutover (applied 2026-12-25)
+
+Applied to `shara-bededdings` on 2026-12-25 with the Supabase and Vercel CLIs, in
+this order: `api_role.sql` with a random 32-character password (kept out of git)
+→ `DATABASE_URL` added to the API project (`reloved/shara-beddings-api`,
+Production, type Secret) → the new API build deployed
+(`https://api.affordablecomfort.ng`) → `schema.sql` + `policies.sql` applied 26
+seconds later, together in one transaction. The verification queries below were
+then run against the live database (`0` triggers, `is_admin` the only function,
+`13` `app_api_access` policies, `rolbypassrls=false`, `payment_service` NOLOGIN),
+the `app_api` write path was probed inside a rolled-back transaction, and the API
+answered `/api/health`, `/api/categories`, `/api/products` with `200` and
+`/api/orders` with `401`. The storefront (`https://affordablecomfort.ng`) was
+redeployed from `frontend/` afterwards. `PAYSTACK_SECRET_KEY` is still absent
+from the API project's environment — see "Open items".
+
+The old build called the SQL functions; the new build needs the new grants. So
+there is a short window — seconds to a minute — where the deployed build and
+the database disagree:
+
+1. Run `supabase/api_role.sql` with a real password (additive: the old build is
+   unaffected), then set `DATABASE_URL` on the API project and in `.env`.
+2. Deploy the new API build, then **immediately** run `supabase/schema.sql` and
+   `supabase/policies.sql` (both drop the old triggers/functions and apply the
+   `app_api` grants). Until the SQL has run, the new build logs
+   `permission denied` for its tables; the reverse order would break the old
+   build's RPC calls. Either way the storefront's read-only catalogue (direct
+   PostgREST with the publishable key) keeps working throughout.
+3. Verify:
+
+```sql
+-- 0 triggers, 1 function (is_admin)
+select count(*) from pg_trigger t join pg_class c on c.oid = t.tgrelid
+  join pg_namespace n on n.oid = c.relnamespace
+ where not t.tgisinternal and n.nspname in ('public','auth');
+select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+ where n.nspname = 'public';
+
+-- app_api: its tables yes, RLS bypass no, auth.users read yes, account_roles write yes
+select has_table_privilege('app_api', 'public.orders', 'select');             -- true
+select rolbypassrls from pg_roles where rolname = 'app_api';                 -- false
+select has_table_privilege('app_api', 'auth.users', 'select');               -- true
+select has_table_privilege('app_api', 'public.account_roles', 'update');     -- true
+select has_table_privilege('anon', 'public.account_roles', 'select');        -- false
+
+-- the old settlement role can no longer log in
+select rolcanlogin from pg_roles where rolname = 'payment_service';           -- false (or no row)
+```
+
+4. Dry-run option: open a transaction, run the three SQL files, run the checks
+   above, then `rollback`. That is how this change was verified against
+   `shara-bededdings` before committing any of it.
 
 ## Security model
 
-The API never holds a privileged database credential. Every request builds a
-Supabase client carrying **the caller's own JWT**, so PostgREST runs it as that
-user and RLS decides every row. The deliberate exceptions are the
-`security definer` functions:
+**The API owns every operation; the database is data definitions only.** There
+are no triggers and no stored procedures left. Each operation (creating an
+order, reserving and restoring stock, the payment state machine, the
+abandoned-checkout sweep, profile creation, review badges, `updated_at`
+timestamps) is a function in the API that runs inside one Postgres transaction
+(`db.js` + `orders.js`, `payment-ops.js`, `catalog.js`, `cart.js`,
+`accounts.js`, `reviews.js`), so it either completes in full or changes nothing.
 
-- `public.create_order()` is the single write path into `orders` and
-  `order_items` now that direct `INSERT` on both tables is revoked. It takes
-  the customer from `auth.uid()` (never from an argument), ignores any
-  client-supplied totals/status/payment_status, and only `authenticated` may
-  execute it.
-- `public.admin_list_users()` and `public.admin_set_user_role()` are the only
-  way the API reaches `auth.users` (email, role claim, sign-in timestamps).
-  Both check `public.is_admin()` inside the function, are executable only by
-  `authenticated`, and refuse to demote the caller's own admin role.
+The API connects to Postgres as its own login role, **`app_api`**
+(`supabase/api_role.sql`), over `DATABASE_URL`. `app_api` is not a table owner
+and cannot bypass RLS: `policies.sql` section 15 grants it the API tables,
+`select on auth.users`, `select`/`update` on the narrow updatable view
+`public.account_roles` (id, email, raw_app_meta_data) and one `app_api_access`
+policy per table. The publishable key the storefront holds still only reaches
+the `anon` and `authenticated` policies below.
+
+`DATABASE_URL` is therefore a **server-side secret with the API's authority** —
+never in `frontend/`, never `NEXT_PUBLIC_`, never logged. There is still no
+`service_role` key anywhere.
 
 | Identity | How it is established | What RLS allows |
 |---|---|---|
 | `anon` | publishable key only, no token | read `categories`, active `products`, their `product_images`, `size_guide`, `material_info`, `reviews`. **No writes. No carts, orders or profiles.** |
-| `authenticated` (user) | `Authorization: Bearer <user JWT>` | the above, plus own `profiles` row, own `cart_items`, read own `orders` + `order_items`, insert own `reviews`, and execute `create_order()` to place an order. Cannot touch the catalogue or another user's rows. |
+| `authenticated` (user) | `Authorization: Bearer <user JWT>` | the above, plus own `profiles` row, own `cart_items`, read own `orders` + `order_items`. Cannot touch the catalogue, another user's rows, or write `orders`/`order_items`/`reviews` (revoked). |
 | `admin` | same JWT whose `app_metadata.role = "admin"` | full write on the catalogue, all orders, all profiles, storage uploads |
+| `app_api` | `DATABASE_URL` (server-side only) | the API's own operations: every public table, read `auth.users`, update `account_roles` |
 
 `public.is_admin()` reads the **signed JWT claim**, not a table:
 
@@ -198,14 +327,17 @@ where email = 'you@example.com';
 
 The user must sign in again before the new claim appears in their JWT.
 
-### Profiles are created by a trigger
+### Profiles are created by the API on first sign-in
 
 `public.profiles` extends `auth.users`, and `cart_items.user_id` and
-`reviews.user_id` reference `profiles` — not `auth.users`. Without the
-`on_auth_user_created` trigger every cart insert fails with
-`cart_items_user_id_fkey` because a newly signed-up customer has no profile row.
-`schema.sql` now installs `public.handle_new_user()` (SECURITY DEFINER) plus a
-backfill for accounts that predate it.
+`reviews.user_id` reference `profiles` — not `auth.users`. Without a profile row
+every cart insert fails with `cart_items_user_id_fkey`.
+
+There is no `on_auth_user_created` trigger any more (section 15): Supabase Auth
+writes `auth.users` directly and the API cannot hook that, so
+`accounts.ensureProfile()` inserts the row on the user's first authenticated API
+call (`insert … on conflict do nothing` — a no-op for every existing account).
+`schema.sql` keeps the one-time backfill for accounts that predate it.
 
 ### Email confirmation and OTP emails
 
@@ -278,14 +410,47 @@ The CLI is already linked to this project (`supabase/.temp/`, git-ignored).
 cd "/Users/mac/Documents/Shara Beddings"
 export SUPABASE_DB_PASSWORD="$(grep '^SUPABASE_DB_PASSWORD=' .env.migration | cut -d= -f2)"
 
-# All three are idempotent - safe to run repeatedly, in this order
-supabase db query --remote=dlnnvvnotebhcnhsnqxh -f supabase/schema.sql   --yes
-supabase db query --remote=dlnnvvnotebhcnhsnqxh -f supabase/seed.sql     --yes
-supabase db query --remote=dlnnvvnotebhcnhsnqxh -f supabase/policies.sql --yes
+# Session-pooler URL for postgres (the direct db.<ref> host is IPv6-only and is
+# refused from most networks). Always pass the target explicitly so a command
+# can never land on the `reloved` project by accident.
+POOL="postgresql://postgres.dlnnvvnotebhcnhsnqxh:$(node -e 'console.log(encodeURIComponent(process.env.SUPABASE_DB_PASSWORD))')@aws-1-us-east-2.pooler.supabase.com:5432/postgres"
+
+# `supabase db query` sends its input as ONE prepared statement, so a
+# multi-statement file fails with "cannot insert multiple commands into a
+# prepared statement". Wrapping the file in a single DO ... EXECUTE makes it one
+# statement - and one implicit transaction, so the file stays all-or-nothing.
+wrap() { { echo 'do $wrap$ begin execute $script$'; cat "$1"; echo '$script$; end $wrap$;'; } > /tmp/wrapped.sql; }
+
+# All four are idempotent - safe to run repeatedly, in this order
+for f in schema.sql seed.sql api_role.sql policies.sql; do
+  wrap "supabase/$f"
+  supabase db query --remote="$POOL" --yes -f /tmp/wrapped.sql
+done
 ```
 
-Always pass `--remote=dlnnvvnotebhcnhsnqxh` explicitly so a command can never
-land on the `reloved` project by accident.
+`--remote=<project-ref>` asks the management API for the connection string; with
+a plain `supabase login` token that answers `unexpected status 403`, which is why
+the pooler URL is passed as `--remote=<url>` instead. Read-only checks take the
+same form: `supabase db query --remote="$POOL" --read-only --yes "<select …>"`.
+
+`supabase/api_role.sql` creates the API's own login role `app_api`. Do not run
+it as-is: put a long random password in place of `CHANGE-ME-STRONG-PASSWORD`
+first, then build `DATABASE_URL` from it (see README, "One-time database
+setup"). Re-running the file is safe and resets the password. To confirm the
+role's privileges (run after `policies.sql`, which grants them):
+
+```sql
+select has_table_privilege('app_api', 'public.orders', 'select');          -- true
+select has_table_privilege('app_api', 'auth.users', 'select');             -- true
+select has_table_privilege('app_api', 'public.account_roles', 'update');   -- true
+select rolbypassrls from pg_roles where rolname = 'app_api';               -- false
+select has_table_privilege('anon', 'public.account_roles', 'select');      -- false
+select has_table_privilege('anon', 'public.orders', 'select');             -- false
+```
+
+The old `payment_service` role is retired: `policies.sql` sets it `NOLOGIN`,
+strips it and (when the executing role may) drops it; `supabase/payment_role.sql`
+no longer exists.
 
 ## Verified live
 
@@ -346,11 +511,75 @@ holds just the four `DEV-` placeholder products from
 - Reviews can no longer self-assign `verified_purchase` (trigger derives it
   from delivered orders).
 
+## Resolved on 2026-12-24
+
+> **Superseded by section 15 (2026-12-25):** the SQL functions and triggers
+> described here (`begin_payment`, `mark_order_paid`, `mark_payment_failed`,
+> `record_payment_checkout`, `expire_unpaid_orders`, `trg_orders_restore_stock`)
+> were moved into the API service and removed from the database. The behaviour
+> below is unchanged — it now lives in `payment-ops.js` / `orders.js`.
+
+Applied to `shara-bededdings` (`schema.sql` then `policies.sql`, multi-statement
+through `pg`):
+
+- **Double charge via parallel checkouts.** `begin_payment()` returns
+  `in_progress` for a checkout minted in the last 30 minutes, and the live
+  checkout (`payment_reference` / `payment_started_at` / `payment_checkout_url`)
+  is handed back instead of a second payable reference.
+  `POST /api/orders/:id/pay` settles it if Paystack says paid, restarts it if the
+  gateway says it died, and resumes the same page otherwise.
+- **Stock never released.** `orders.stock_reserved` plus the trigger
+  `trg_orders_restore_stock` → `restore_stock_on_cancel()` restock exactly once
+  on cancel; `expire_unpaid_orders(int)` cancels abandoned checkouts (window
+  `ORDER_PAYMENT_WINDOW_MINUTES`, floor 60) and the trigger restocks them.
+- **Silent payment mismatches.** A gateway-confirmed payment that does not match
+  the order total is recorded with `mark_payment_failed()` as a `'failed'`
+  attempt whose `payment_gateway_response` is the mismatch note
+  (`payments.js: mismatchNote`) instead of vanishing; the verify route answers
+  `rejected: true`.
+- Checked live against the remote database inside a rolled-back transaction:
+  `create_order` (stock 60 → 58, `stock_reserved = true`) → `begin_payment` twice
+  (second returns `in_progress`, same reference) → `record_payment_checkout`
+  (`ok` / `invalid_url` for a non-Paystack URL / `not_current` for a stale
+  reference, then `begin_payment` hands the stored page back) →
+  `mark_order_paid` with a wrong amount (`amount_mismatch`, expected 7900) →
+  `mark_payment_failed` records the note and clears the live pointers → retry
+  mints a new reference while the *first* reference still settles the order
+  (`paid`, `processing`, `paid_at` set, `begin_payment` now `already_paid`) →
+  cancel restocks once, and un-cancel + cancel again changes nothing →
+  `expire_unpaid_orders(120)` cancels an order aged 3 h and restores its stock,
+  `expire_unpaid_orders(1)` clamps to `minutes: 60` and leaves a fresh order
+  `pending` → a legacy `stock_reserved = false` order never restocks. `anon` has
+  no EXECUTE on any of these; `payment_service` reaches only `mark_order_paid`
+  and `mark_payment_failed`.
+
 ## Open items (not yet done)
 
 - **Guest checkout is not supported.** `cart_items` and `orders` require a
   signed-in user.
-- **No payment provider is integrated.** Orders start with
-  `payment_status = 'pending'`; the admin updates it from `/admin/dashboard`.
+- **Online payment (Paystack) is wired up and `PAYSTACK_SECRET_KEY` is set** on
+  the API project (Production, `Secret`). The operations and API routes are in
+  place (`paymentOps.beginPayment`, `recordPaymentCheckout`, `settleOrderPaid`,
+  `settleOrderFailed`, `orders.expireUnpaidOrders`, `/api/orders/:id/pay`,
+  `/api/payments/verify`, `/api/payments/webhook`). The API project's Production
+  environment holds `DATABASE_URL`, `PAYSTACK_SECRET_KEY`, `CRON_SECRET`,
+  `NODE_ENV`, `NEXT_PUBLIC_APP_URL`, `SUPABASE_PUBLISHABLE_KEY` and
+  `SUPABASE_URL`. What is still outstanding is outside the code: the Paystack
+  dashboard must have the webhook
+  (`https://api.affordablecomfort.ng/api/payments/webhook`) and the callback
+  (`https://affordablecomfort.ng/orders`) registered **in Live mode** — dashboard
+  settings are per mode, so Test and Live each need their own — and one real
+  purchase has to be run end to end. Without the key the API answers
+  `503 PAYMENTS_NOT_CONFIGURED` and no order can be paid (there is no
+  WhatsApp/offline fallback).
+- **The scheduled abandonment sweep runs once a day, not every 15 minutes.**
+  `vercel.json` schedules `GET /api/cron/expire-orders` at `0 3 * * *` (UTC, ≈04:00
+  Lagos) because the Vercel project is on the Hobby plan, which rejects
+  sub-daily cron expressions at deploy time ("Hobby accounts are limited to daily
+  cron jobs"). `CRON_SECRET` is set on the API project (Production, `Secret`), so
+  Vercel Cron's `Authorization: Bearer` header is accepted and every other caller
+  gets `401`. On Pro, change the schedule to `*/15 * * * *` and redeploy — nothing
+  else changes. The lazy sweep on `POST /api/orders` / `POST /api/orders/:id/pay`
+  stays either way, so checkout is never blocked by a stale reservation.
 - **No order/shipping notification emails yet** — auth mail goes out through
   Resend SMTP, but order/shipping notifications are not wired up.

@@ -1,5 +1,15 @@
 -- AffordableComfort Supabase Schema
 -- Run this in the Supabase SQL Editor
+--
+-- This file is DATA DEFINITIONS ONLY: tables, columns, constraints, indexes and
+-- the one-time data backfills. There are no triggers and no stored procedures -
+-- every operation (creating an order, reserving and restoring stock, the
+-- payment state machine, the abandoned-checkout sweep, profile creation on
+-- first sign-in, updated_at timestamps) is owned by the API service and runs in
+-- a Postgres transaction there: see db.js, orders.js, payment-ops.js,
+-- accounts.js, catalog.js, cart.js and reviews.js in the repository root.
+-- The drop statements below remove the old trigger functions from databases
+-- created before that change.
 
 -- Profiles table extending auth.users
 create table if not exists public.profiles (
@@ -105,6 +115,28 @@ create table if not exists public.orders (
   billing_address jsonb not null,
   payment_method text,
   stripe_payment_id text,
+  -- Paystack hosted checkout (see public.mark_order_paid() below). Every
+  -- reference ever minted for this order is kept (newest last, capped at 20) so
+  -- a payment that lands on an older reference still settles it.
+  payment_references text[] not null default '{}',
+  -- The one checkout that is currently open for this order: the newest
+  -- reference, when it was minted and the Paystack page it points at. A second
+  -- tab is sent back to this same checkout instead of being given a second
+  -- payable reference. Cleared on paid / failed.
+  payment_reference text,
+  payment_started_at timestamptz,
+  payment_checkout_url text,
+  payment_channel text,
+  payment_amount decimal(12, 2),
+  payment_gateway_response text,
+  paid_at timestamptz,
+  -- True while this order is holding stock: orders.createOrder() decrements
+  -- products.stock_quantity and sets this, and cancelling the order (admin
+  -- status change or the abandoned-checkout sweep, both in orders.js) puts the
+  -- stock back and clears it in the same transaction. Orders that never
+  -- decremented stock (seed data, pre-Paystack orders) keep it false, so
+  -- cancelling them cannot invent stock.
+  stock_reserved boolean not null default false,
   notes text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
@@ -313,6 +345,34 @@ begin
   end if;
 end $$;
 
+-- Online payment (Paystack hosted checkout). A customer can open the checkout
+-- more than once for the same order, so every reference ever minted is kept in
+-- payment_references: a payment that lands on an older reference still settles
+-- the order instead of being lost. The settlement columns are written only by
+-- the API's settleOrderPaid() operation (payment-ops.js) and by admins.
+-- stripe_payment_id stays from the original template and is unused.
+alter table public.orders add column if not exists payment_references text[] not null default '{}';
+alter table public.orders add column if not exists payment_reference text;
+alter table public.orders add column if not exists payment_started_at timestamptz;
+alter table public.orders add column if not exists payment_checkout_url text;
+alter table public.orders add column if not exists payment_channel text;
+alter table public.orders add column if not exists payment_amount decimal(12, 2);
+alter table public.orders add column if not exists payment_gateway_response text;
+alter table public.orders add column if not exists paid_at timestamptz;
+alter table public.orders add column if not exists stock_reserved boolean not null default false;
+
+-- Settling a payment looks an order up by reference
+-- (`payment_references @> array[reference]`): this GIN index serves it.
+create index if not exists idx_orders_payment_references
+  on public.orders using gin (payment_references);
+
+-- Stock restoration on cancel used to be the trg_orders_restore_stock trigger
+-- (public.restore_stock_on_cancel()). It is now orders.setOrderStatus() /
+-- orders.expireUnpaidOrders() in the API - see orders.js. Drop the trigger and
+-- its function from databases created before that change.
+drop trigger if exists trg_orders_restore_stock on public.orders;
+drop function if exists public.restore_stock_on_cancel();
+
 -- Default delivery address saved from the account page and pre-filled at
 -- checkout. Same JSONB keys as orders.delivery_address: line1, line2, city,
 -- region, postal_code, country. One address per customer is enough for the
@@ -382,79 +442,29 @@ begin
   end if;
 end $$;
 
--- Auto-maintain updated_at instead of relying on the client.
-create or replace function public.set_updated_at()
-returns trigger
-language plpgsql
-as $$
-begin
-  new.updated_at = now();
-  return new;
-end;
-$$;
-
+-- updated_at is written by the API on every UPDATE (there is no trigger any
+-- more): accounts.updateProfile(), catalog.updateProduct(),
+-- catalog.saveStoreSettings(), catalog.saveLandingContent(), cart.*, orders.*
+-- and payment-ops.* all set `updated_at = now()` in the statement that changes
+-- the row. Drop the old triggers and their function from databases created
+-- before that change.
 drop trigger if exists trg_profiles_updated_at on public.profiles;
-create trigger trg_profiles_updated_at before update on public.profiles
-  for each row execute function public.set_updated_at();
-
 drop trigger if exists trg_products_updated_at on public.products;
-create trigger trg_products_updated_at before update on public.products
-  for each row execute function public.set_updated_at();
-
 drop trigger if exists trg_cart_items_updated_at on public.cart_items;
-create trigger trg_cart_items_updated_at before update on public.cart_items
-  for each row execute function public.set_updated_at();
-
 drop trigger if exists trg_orders_updated_at on public.orders;
-create trigger trg_orders_updated_at before update on public.orders
-  for each row execute function public.set_updated_at();
-
 drop trigger if exists trg_landing_page_content_updated_at on public.landing_page_content;
-create trigger trg_landing_page_content_updated_at before update on public.landing_page_content
-  for each row execute function public.set_updated_at();
-
 drop trigger if exists trg_store_settings_updated_at on public.store_settings;
-create trigger trg_store_settings_updated_at before update on public.store_settings
-  for each row execute function public.set_updated_at();
+drop function if exists public.set_updated_at();
 
--- Every signup gets a profile row. public.profiles extends auth.users, and both
--- cart_items.user_id and reviews.user_id reference it, so without this trigger a
--- freshly signed-up customer has no profile and every cart insert fails with a
--- foreign key violation.
-create or replace function public.handle_new_user()
-returns trigger
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_first text;
-  v_last text;
-  v_full text;
-begin
-  v_full := trim(coalesce(new.raw_user_meta_data->>'full_name', ''));
-  v_first := coalesce(
-    nullif(trim(new.raw_user_meta_data->>'first_name'), ''),
-    nullif(split_part(v_full, ' ', 1), ''),
-    nullif(split_part(coalesce(new.email, ''), '@', 1), ''),
-    'customer'
-  );
-  v_last := coalesce(
-    nullif(trim(new.raw_user_meta_data->>'last_name'), ''),
-    nullif(trim(substr(v_full, length(split_part(v_full, ' ', 1)) + 1)), ''),
-    ''
-  );
-
-  insert into public.profiles (id, first_name, last_name)
-  values (new.id, v_first, v_last)
-  on conflict (id) do nothing;
-  return new;
-end;
-$$;
-
+-- Every account has a profile row (public.profiles extends auth.users, and
+-- cart_items.user_id / reviews.user_id / orders.user_id reference it). Supabase
+-- Auth writes auth.users directly during signup and the API cannot hook that
+-- with a trigger any more, so the row is created by accounts.ensureProfile() on
+-- the user's first authenticated API call ("insert ... on conflict do nothing").
+-- Drop the old trigger and function from databases created before that change;
+-- the backfill below covers accounts that signed up while it was missing.
 drop trigger if exists on_auth_user_created on auth.users;
-create trigger on_auth_user_created after insert on auth.users
-  for each row execute function public.handle_new_user();
+drop function if exists public.handle_new_user();
 
 -- Backfill accounts created before the trigger existed.
 insert into public.profiles (id, first_name, last_name)
@@ -510,257 +520,47 @@ create unique index if not exists idx_cart_items_user_product
   on public.cart_items (user_id, product_id)
   where user_id is not null;
 
--- Replace older fee functions and the order RPC. PostgreSQL cannot rename an
--- input parameter in place, and the old one-argument quote would clash with the
--- currency-aware version below. policies.sql re-applies the execute grants.
-drop function if exists public.create_order(jsonb, jsonb, jsonb, text, text, text, text);
-drop function if exists public.order_totals(numeric);
-drop function if exists public.order_shipping(numeric);
-
--- The delivery fee is a flat fee per currency, waived once the subtotal reaches
--- that currency's optional threshold. It is editable at /admin/delivery and
--- stored in public.store_settings, so this is the only place the fee is quoted.
-create or replace function public.order_delivery_fee(
-  p_subtotal numeric,
-  p_currency text default 'NGN'
-)
-returns numeric
-language sql
-stable
-as $$
-  select case
-    when lower(coalesce(nullif(trim(p_currency), ''), 'NGN')) = 'usd' then
-      case
-        when s.usd_free_delivery_threshold is not null
-          and coalesce(p_subtotal, 0) >= s.usd_free_delivery_threshold then 0::numeric
-        else coalesce(s.usd_delivery_fee, 0)
-      end
-    else
-      case
-        when s.ngn_free_delivery_threshold is not null
-          and coalesce(p_subtotal, 0) >= s.ngn_free_delivery_threshold then 0::numeric
-        else coalesce(s.ngn_delivery_fee, 0)
-      end
-  end
-  from (select 1) as _
-  left join public.store_settings s on s.id = 1
-$$;
-
--- Single source of truth for order totals. Tax is 0 until a tax rule exists.
--- Consumers never pass totals in; they always come from here.
-create or replace function public.order_totals(
-  p_subtotal numeric,
-  p_currency text default 'NGN'
-)
-returns jsonb
-language sql
-stable
-as $$
-  select jsonb_build_object(
-    'subtotal', round(coalesce(p_subtotal, 0), 2),
-    'tax', 0,
-    'delivery_fee', public.order_delivery_fee(p_subtotal, p_currency),
-    'total', round(coalesce(p_subtotal, 0) + public.order_delivery_fee(p_subtotal, p_currency), 2),
-    'free_delivery_threshold',
-    case
-      when lower(coalesce(nullif(trim(p_currency), ''), 'NGN')) = 'usd'
-        then s.usd_free_delivery_threshold
-      else s.ngn_free_delivery_threshold
-    end
-  )
-  from (select 1) as _
-  left join public.store_settings s on s.id = 1
-$$;
-
--- Creates an order, its line items, decrements stock and clears the caller's
--- cart in one transaction. SECURITY DEFINER on purpose: direct INSERT on
--- public.orders / public.order_items is revoked (see policies.sql), so this
--- function is the only write path. It derives the customer from auth.uid() and
--- ignores any client-supplied totals, status or payment_status.
-create or replace function public.create_order(
-  p_items jsonb,
-  p_delivery_address jsonb,
-  p_billing_address jsonb default null,
-  p_email text default null,
-  p_phone text default null,
-  p_payment_method text default null,
-  p_notes text default null
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_user_id uuid := auth.uid();
-  v_email text;
-  v_item jsonb;
-  v_product public.products%rowtype;
-  v_quantity int;
-  v_currency text;
-  v_product_currency text;
-  v_subtotal numeric := 0;
-  v_totals jsonb;
-  v_lines jsonb := '[]'::jsonb;
-  v_order public.orders%rowtype;
-begin
-  if v_user_id is null then
-    raise exception 'A valid access token is required' using errcode = 'P0001';
-  end if;
-
-  if p_delivery_address is null or jsonb_typeof(p_delivery_address) <> 'object' then
-    raise exception 'delivery_address is required' using errcode = 'P0001';
-  end if;
-
-  if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
-    raise exception 'items must be a non-empty array' using errcode = 'P0001';
-  end if;
-
-  v_email := coalesce(nullif(trim(p_email), ''), nullif(auth.jwt() ->> 'email', ''));
-  if v_email is null then
-    raise exception 'An email address is required' using errcode = 'P0001';
-  end if;
-
-  for v_item in select value from jsonb_array_elements(p_items) loop
-    if (v_item ->> 'product_id') is null
-       or (v_item ->> 'product_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
-      raise exception 'Every item needs a valid product_id' using errcode = 'P0001';
-    end if;
-
-    if coalesce(v_item ->> 'quantity', '') !~ '^[0-9]+$' then
-      raise exception 'Item quantities must be positive integers' using errcode = 'P0001';
-    end if;
-    v_quantity := (v_item ->> 'quantity')::int;
-    if v_quantity < 1 then
-      raise exception 'Item quantities must be positive integers' using errcode = 'P0001';
-    end if;
-
-    -- Lock the row: two concurrent orders cannot both pass the stock check and
-    -- oversell the same product.
-    select * into v_product
-      from public.products
-     where id = (v_item ->> 'product_id')::uuid
-       for update;
-
-    if not found then
-      raise exception 'Product % is unavailable', (v_item ->> 'product_id') using errcode = 'P0001';
-    end if;
-    if not v_product.is_active then
-      raise exception '% is no longer available', v_product.name using errcode = 'P0001';
-    end if;
-    if v_product.stock_quantity <= 0 then
-      raise exception '% is out of stock', v_product.name using errcode = 'P0001';
-    end if;
-    if v_quantity > v_product.stock_quantity then
-      raise exception 'Only % of % left in stock', v_product.stock_quantity, v_product.name using errcode = 'P0001';
-    end if;
-
-    -- An order has one currency. Mixing Naira and Dollar lines would make the
-    -- numeric subtotal meaningless, so reject it inside the transaction even if
-    -- a product's currency changed while it sat in someone's cart.
-    v_product_currency := coalesce(nullif(trim(v_product.currency), ''), 'NGN');
-    if v_currency is null then
-      v_currency := v_product_currency;
-    elsif v_currency <> v_product_currency then
-      raise exception 'All items in one order must use the same currency' using errcode = 'P0001';
-    end if;
-
-    v_subtotal := v_subtotal + (v_product.price * v_quantity);
-    v_lines := v_lines || jsonb_build_object(
-      'product_id', v_product.id,
-      'quantity', v_quantity,
-      'price', v_product.price,
-      'selected_options',
-      case
-        when jsonb_typeof(v_item -> 'selected_options') = 'object' then v_item -> 'selected_options'
-        else '{}'::jsonb
-      end
-    );
-
-    update public.products
-       set stock_quantity = stock_quantity - v_quantity
-     where id = v_product.id;
-  end loop;
-
-  v_totals := public.order_totals(v_subtotal, v_currency);
-
-  insert into public.orders (
-    user_id, email, phone, status, payment_status, currency,
-    subtotal, tax, delivery_fee, total,
-    delivery_address, billing_address, payment_method, notes
-  ) values (
-    v_user_id,
-    v_email,
-    nullif(trim(p_phone), ''),
-    'pending',
-    'pending',
-    coalesce(v_currency, 'NGN'),
-    (v_totals ->> 'subtotal')::numeric,
-    (v_totals ->> 'tax')::numeric,
-    (v_totals ->> 'delivery_fee')::numeric,
-    (v_totals ->> 'total')::numeric,
-    p_delivery_address,
-    coalesce(p_billing_address, p_delivery_address),
-    nullif(trim(p_payment_method), ''),
-    nullif(trim(p_notes), '')
-  )
-  returning * into v_order;
-
-  insert into public.order_items (order_id, product_id, quantity, price, selected_options)
-  select
-    v_order.id,
-    (line ->> 'product_id')::uuid,
-    (line ->> 'quantity')::int,
-    (line ->> 'price')::numeric,
-    coalesce(line -> 'selected_options', '{}'::jsonb)
-  from jsonb_array_elements(v_lines) as line;
-
-  -- The whole cart is considered ordered and is cleared last, so a failure
-  -- above leaves the customer's cart untouched.
-  delete from public.cart_items where user_id = v_user_id;
-
-  return to_jsonb(v_order);
-end;
-$$;
-
--- Reviews cannot self-award "verified purchase", and the display name always
--- comes from the reviewer's own profile. Enforced by trigger so it holds for
--- direct PostgREST writes too, not just the API.
-create or replace function public.reviews_enforce_server_fields()
-returns trigger
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_name text;
-begin
-  if tg_op = 'UPDATE' and not public.is_admin() then
-    new.product_id := old.product_id;
-    new.user_id := old.user_id;
-  end if;
-
-  if new.user_id is not null then
-    select p.full_name into v_name from public.profiles p where p.id = new.user_id;
-    if v_name is not null and not public.is_admin() then
-      new.reviewer_name := v_name;
-    end if;
-
-    new.verified_purchase := exists (
-      select 1
-        from public.order_items oi
-        join public.orders o on o.id = oi.order_id
-       where oi.product_id = new.product_id
-         and o.user_id = new.user_id
-         and o.status = 'delivered'
-    );
-  end if;
-
-  return new;
-end;
-$$;
+-- ============================================================
+-- Functions that moved into the API service
+-- ============================================================
+-- The pricing rules and every order/payment operation used to be SQL functions
+-- in this file. They are now plain JavaScript in the API, each one a single
+-- Postgres transaction: order-rules.js (delivery fee + order totals), orders.js
+-- (createOrder, setOrderStatus + restock, expireUnpaidOrders) and payment-ops.js
+-- (beginPayment, recordPaymentCheckout, settleOrderPaid, settleOrderFailed).
+-- reviews.reviewer_name and reviews.verified_purchase are derived by
+-- reviews.createReview() instead of the old trg_reviews_server_fields trigger.
+-- The drop statements below remove the old objects from databases created
+-- before that change; a fresh install has nothing to drop.
 
 drop trigger if exists trg_reviews_server_fields on public.reviews;
-create trigger trg_reviews_server_fields
-  before insert or update on public.reviews
-  for each row execute function public.reviews_enforce_server_fields();
+drop function if exists public.reviews_enforce_server_fields();
+drop function if exists public.create_order(jsonb, jsonb, jsonb, text, text, text, text);
+drop function if exists public.order_totals(numeric, text);
+drop function if exists public.order_totals(numeric);
+drop function if exists public.order_delivery_fee(numeric, text);
+drop function if exists public.order_shipping(numeric);
+drop function if exists public.begin_payment(uuid);
+drop function if exists public.mark_order_paid(text, bigint, text, text, text, timestamptz);
+drop function if exists public.mark_payment_failed(text, text, text);
+drop function if exists public.expire_unpaid_orders(int);
+drop function if exists public.record_payment_checkout(uuid, text, text);
+
+-- ============================================================
+-- Account roles view (auth.users is owned by Supabase Auth)
+-- ============================================================
+-- Changing a customer's role writes auth.users.raw_app_meta_data, the claim
+-- is_admin() reads. The API's app_api role cannot be granted UPDATE on
+-- auth.users (the SQL editor's postgres role holds SELECT WITH GRANT OPTION
+-- there, not UPDATE), so this narrow updatable view provides the one write the
+-- admin panel needs. It is owned by postgres, and PostgreSQL checks the base
+-- table against the VIEW OWNER's privileges - so app_api can update exactly
+-- these columns through it, and nothing else in auth.users.
+--
+-- Views cannot carry RLS: the revoke below keeps this one off the public
+-- PostgREST surface (anon / authenticated get no access at all). Only app_api
+-- is granted select + update on it (policies.sql section 15).
+create or replace view public.account_roles as
+  select id, email::text as email, raw_app_meta_data from auth.users;
+
+revoke all on public.account_roles from public, anon, authenticated;

@@ -360,12 +360,12 @@ test('api_role.sql creates a plain login role with no RLS bypass', () => {
   assert.match(policies, /drop role payment_service/i);
 });
 
-test('policies.sql grants app_api its tables, auth.users and RLS policies', () => {
+test('policies.sql grants app_api its tables, the account views and RLS policies', () => {
   assert.match(
     policies,
     /grant select, insert, update, delete on all tables in schema public to app_api/i
   );
-  assert.match(policies, /grant select on auth\.users to app_api/i);
+  assert.match(policies, /grant select on public\.account_directory to app_api/i);
   assert.match(policies, /grant select, update on public\.account_roles to app_api/i);
   assert.match(policies, /grant execute on function public\.is_admin\(\) to app_api/i);
   // The grants and policies are skipped (with a notice) until the role exists.
@@ -394,6 +394,30 @@ test('role changes go through the narrow account_roles view, never direct auth.u
   assert.match(accountsModule, /update public\.account_roles u/);
   assert.doesNotMatch(accountsModule, /update auth\.users/);
   assert.doesNotMatch(policies, /grant update \(raw_app_meta_data\) on auth\.users/i);
+});
+
+test('the admin directory reads auth.users through the postgres-owned account_directory view', () => {
+  // app_api can never read auth.users directly: the auth schema belongs to
+  // supabase_admin and postgres has no grant option to hand out USAGE, so a
+  // table grant there is unreachable (42501 permission denied for schema auth,
+  // which surfaced as a bogus 403 on /admin/users) - and auth.users has RLS
+  // with no policy for app_api. The view is owned by postgres, which has both
+  // USAGE on auth and BYPASSRLS.
+  assert.match(
+    schema,
+    /create or replace view public\.account_directory as\s+select\s+u\.id,\s+u\.email::text as email,\s+coalesce\(nullif\(u\.raw_app_meta_data ->> 'role', ''\), 'customer'\) as role,\s+\(u\.email_confirmed_at is not null\) as email_confirmed,\s+u\.created_at,\s+u\.last_sign_in_at\s+from auth\.users u/i
+  );
+  assert.match(schema, /revoke all on public\.account_directory from public, anon, authenticated/i);
+  // The directory never selects the credential columns.
+  const viewStart = schema.indexOf('create or replace view public.account_directory');
+  const viewDef = schema.slice(viewStart, schema.indexOf(';', viewStart));
+  assert.doesNotMatch(viewDef, /encrypted_password|raw_app_meta_data\s*,/i);
+  // policies.sql grants the view instead of the unreachable table.
+  assert.doesNotMatch(policies, /grant select on auth\.users to app_api/i);
+  assert.match(policies, /grant select on public\.account_directory to app_api/i);
+  // accounts.js reads the view, never auth.users.
+  assert.match(accountsModule, /from public\.account_directory u/);
+  assert.doesNotMatch(accountsModule, /from auth\.users/);
 });
 
 

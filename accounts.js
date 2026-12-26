@@ -8,9 +8,13 @@
 //
 // The admin directory reads auth.users, which the removed SQL functions
 // (admin_list_users / admin_set_user_role) reached with SECURITY DEFINER. The
-// API now connects as the app_api role, which policies.sql grants
-// `select on auth.users` plus select/update on the narrow updatable view
-// public.account_roles (id, email, raw_app_meta_data) that role changes use.
+// API now connects as the app_api role and goes through two views owned by
+// postgres (schema.sql), because app_api can never read auth.users directly:
+// the auth schema belongs to supabase_admin (no USAGE for app_api, and postgres
+// has no grant option to hand it out) and auth.users has RLS with no policy for
+// app_api. public.account_directory is the read side (email, role, confirmation
+// and the two timestamps); public.account_roles is the write side
+// (id, email, raw_app_meta_data) that role changes update.
 
 const db = require('./db');
 
@@ -82,15 +86,17 @@ async function updateProfile(userId, updates = {}) {
 // All accounts, newest first, with profile details, account status and how many
 // orders each customer has placed. Optional search matches email, name or phone
 // (case-insensitive substring, matched with position() so `%` and `_` are
-// literal characters). Reads auth.users columns; only admin routes call this.
+// literal characters). The account columns come from public.account_directory,
+// the postgres-owned view over auth.users (see the header note); only admin
+// routes call this.
 async function listUsers({ search, userId } = {}) {
   const term = textOrNull(search);
   return db.query(
     `select
        u.id,
-       u.email::text as email,
-       coalesce(nullif(u.raw_app_meta_data ->> 'role', ''), 'customer') as role,
-       (u.email_confirmed_at is not null) as email_confirmed,
+       u.email,
+       u.role,
+       u.email_confirmed,
        u.created_at,
        u.last_sign_in_at,
        coalesce(p.first_name, '') as first_name,
@@ -100,7 +106,7 @@ async function listUsers({ search, userId } = {}) {
        p.address,
        coalesce(o.order_count, 0) as order_count,
        o.last_order_at
-     from auth.users u
+     from public.account_directory u
      left join public.profiles p on p.id = u.id
      left join lateral (
        select count(*) as order_count, max(ord.created_at) as last_order_at

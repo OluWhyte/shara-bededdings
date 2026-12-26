@@ -313,7 +313,8 @@ export type Review = {
 
 /**
  * One row from GET /api/admin/users. The auth.user columns (email, role,
- * confirmation, last sign-in) come from public.admin_list_users(); the rest
+ * confirmation, last sign-in) come from the postgres-owned view
+ * public.account_directory (the API cannot read auth.users directly); the rest
  * is the matching profiles row plus an order count.
  */
 export type AdminUser = {

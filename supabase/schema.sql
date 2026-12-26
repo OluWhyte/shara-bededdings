@@ -564,3 +564,35 @@ create or replace view public.account_roles as
   select id, email::text as email, raw_app_meta_data from auth.users;
 
 revoke all on public.account_roles from public, anon, authenticated;
+
+-- ============================================================
+-- Account directory view (the read side of auth.users)
+-- ============================================================
+-- The admin user list needs five read-only columns from auth.users (email,
+-- role, confirmation state, created_at, last_sign_in_at). app_api cannot read
+-- that table directly, for two reasons:
+--
+--   * PostgreSQL checks USAGE on the schema before any table privilege, and the
+--     auth schema belongs to supabase_admin. The SQL editor's postgres role has
+--     USAGE but no grant option there, so `grant usage on schema auth` is a
+--     silent no-op ("no privileges were granted") and the table-level
+--     `grant select on auth.users` app_api holds is unreachable - a direct read
+--     fails with 42501 permission denied for schema auth.
+--   * RLS is enabled on auth.users with no policy for app_api.
+--
+-- A view owned by postgres sidesteps both: it runs with the owner's privileges
+-- (postgres has USAGE on auth and BYPASSRLS), and it exposes only the columns
+-- below - no raw_app_meta_data, no encrypted_password. Like account_roles it
+-- is revoked from public/anon/authenticated so it never reaches PostgREST;
+-- only app_api is granted select on it (policies.sql section 15).
+create or replace view public.account_directory as
+  select
+    u.id,
+    u.email::text as email,
+    coalesce(nullif(u.raw_app_meta_data ->> 'role', ''), 'customer') as role,
+    (u.email_confirmed_at is not null) as email_confirmed,
+    u.created_at,
+    u.last_sign_in_at
+  from auth.users u;
+
+revoke all on public.account_directory from public, anon, authenticated;

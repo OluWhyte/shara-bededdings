@@ -133,7 +133,9 @@ There is deliberately **no `service_role` key anywhere**. See
     `security definer` with `set search_path = public`, call `public.is_admin()`
     themselves (refusing self-demotion with `P0001`), and are revoked from
     `public`/`anon` with execute granted only to `authenticated`. This is how
-    the API reads `auth.users` without a service-role key. The matching UI is
+    the API reads `auth.users` without a service-role key (superseded on
+    2026-12-25: both functions were dropped and the API now reads the
+    `public.account_directory` view — see section 15). The matching UI is
     `/admin/users`.
 14. Online payment — Paystack hosted checkout. **Moved to the API on
     2026-12-25** (see section 15). The columns it added (`orders.payment_*`,
@@ -179,13 +181,13 @@ What replaced them, in the repository root:
 | `trg_reviews_server_fields` | `reviews.createReview()` derives `verified_purchase` + `reviewer_name`; direct writes to `reviews` are revoked |
 | `on_auth_user_created` / `handle_new_user()` | `accounts.ensureProfile()` on the user's first authenticated call (`insert … on conflict do nothing`) |
 | `set_updated_at()` triggers | `updated_at = now()` written by every UPDATE in the service modules |
-| `admin_list_users()` / `admin_set_user_role()` | `accounts.listUsers()` (reads `auth.users`) and `accounts.setUserRole()` (updates `public.account_roles`) |
+| `admin_list_users()` / `admin_set_user_role()` | `accounts.listUsers()` (reads `public.account_directory`) and `accounts.setUserRole()` (updates `public.account_roles`) |
 
 New database objects:
 
 - Role `app_api` (`supabase/api_role.sql`) — the API's own login.
 - `policies.sql` section 15 — `app_api` grants (`select/insert/update/delete` on
-  the public tables, `select on auth.users`, `select, update` on
+  the public tables, `select` on `public.account_directory`, `select, update` on
   `public.account_roles`, execute on `is_admin()`) plus one `app_api_access`
   RLS policy per table. Guarded by
   `if not exists (select 1 from pg_roles where rolname = 'app_api')`, so the
@@ -196,6 +198,20 @@ New database objects:
   role holds SELECT-with-grant-option there but not UPDATE, so it cannot hand
   `app_api` an UPDATE grant; the view is owned by `postgres`, and PostgreSQL
   checks the base table against the view owner. Role changes write through it.
+- View `public.account_directory` (`schema.sql`) — the read side of `auth.users`
+  for the admin user list: `id`, `email`, `role` (from `raw_app_meta_data`,
+  defaulting to `customer`), `email_confirmed`, `created_at`,
+  `last_sign_in_at`; revoked from `public`/`anon`/`authenticated`, `select`
+  granted to `app_api` only. **`app_api` can never read `auth.users` directly**:
+  PostgreSQL checks `USAGE` on the schema before any table privilege, the `auth`
+  schema belongs to `supabase_admin` and `postgres` holds no grant option on it,
+  so `grant usage on schema auth` is a silent no-op ("no privileges were
+  granted") and a `grant select on auth.users` is unreachable — a direct read
+  fails with `42501 permission denied for schema auth`. RLS on `auth.users` (no
+  policy for `app_api`) would block it too. The view runs with the owner's
+  privileges (`postgres` has USAGE on `auth` and `BYPASSRLS`), the same pattern
+  as `account_roles`. Without it `GET /api/admin/users` answered a bogus
+  `403 Administrator privileges required` (found live on 2026-12-26).
 - `reviews`: `insert, update, delete` revoked from `anon`/`authenticated`. The
   old trigger enforced the server-derived fields for direct PostgREST writes;
   with no triggers left, direct writes are closed instead.
@@ -238,12 +254,17 @@ select count(*) from pg_trigger t join pg_class c on c.oid = t.tgrelid
 select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
  where n.nspname = 'public';
 
--- app_api: its tables yes, RLS bypass no, auth.users read yes, account_roles write yes
+-- app_api: its tables yes, RLS bypass no, account_directory read yes, account_roles write yes
 select has_table_privilege('app_api', 'public.orders', 'select');             -- true
 select rolbypassrls from pg_roles where rolname = 'app_api';                 -- false
-select has_table_privilege('app_api', 'auth.users', 'select');               -- true
+select has_table_privilege('app_api', 'public.account_directory', 'select'); -- true
 select has_table_privilege('app_api', 'public.account_roles', 'update');     -- true
+select has_table_privilege('anon', 'public.account_directory', 'select');    -- false
 select has_table_privilege('anon', 'public.account_roles', 'select');        -- false
+-- Do NOT check auth.users directly: `has_table_privilege` and any
+-- `select ... from auth.users` fail for app_api with
+-- "42501 permission denied for schema auth" (and `grant usage on schema auth`
+-- is a silent no-op for postgres). The views above are the access path.
 
 -- the old settlement role can no longer log in
 select rolcanlogin from pg_roles where rolname = 'payment_service';           -- false (or no row)
@@ -266,9 +287,9 @@ timestamps) is a function in the API that runs inside one Postgres transaction
 The API connects to Postgres as its own login role, **`app_api`**
 (`supabase/api_role.sql`), over `DATABASE_URL`. `app_api` is not a table owner
 and cannot bypass RLS: `policies.sql` section 15 grants it the API tables,
-`select on auth.users`, `select`/`update` on the narrow updatable view
-`public.account_roles` (id, email, raw_app_meta_data) and one `app_api_access`
-policy per table. The publishable key the storefront holds still only reaches
+`select` on `public.account_directory`, `select`/`update` on the narrow
+updatable view `public.account_roles` (id, email, raw_app_meta_data) and one
+`app_api_access` policy per table. The publishable key the storefront holds still only reaches
 the `anon` and `authenticated` policies below.
 
 `DATABASE_URL` is therefore a **server-side secret with the API's authority** —
@@ -280,7 +301,7 @@ never in `frontend/`, never `NEXT_PUBLIC_`, never logged. There is still no
 | `anon` | publishable key only, no token | read `categories`, active `products`, their `product_images`, `size_guide`, `material_info`, `reviews`. **No writes. No carts, orders or profiles.** |
 | `authenticated` (user) | `Authorization: Bearer <user JWT>` | the above, plus own `profiles` row, own `cart_items`, read own `orders` + `order_items`. Cannot touch the catalogue, another user's rows, or write `orders`/`order_items`/`reviews` (revoked). |
 | `admin` | same JWT whose `app_metadata.role = "admin"` | full write on the catalogue, all orders, all profiles, storage uploads |
-| `app_api` | `DATABASE_URL` (server-side only) | the API's own operations: every public table, read `auth.users`, update `account_roles` |
+| `app_api` | `DATABASE_URL` (server-side only) | the API's own operations: every public table, read `account_directory`, update `account_roles` |
 
 `public.is_admin()` reads the **signed JWT claim**, not a table:
 
@@ -441,11 +462,14 @@ role's privileges (run after `policies.sql`, which grants them):
 
 ```sql
 select has_table_privilege('app_api', 'public.orders', 'select');          -- true
-select has_table_privilege('app_api', 'auth.users', 'select');             -- true
+select has_table_privilege('app_api', 'public.account_directory', 'select'); -- true
 select has_table_privilege('app_api', 'public.account_roles', 'update');   -- true
 select rolbypassrls from pg_roles where rolname = 'app_api';               -- false
 select has_table_privilege('anon', 'public.account_roles', 'select');      -- false
 select has_table_privilege('anon', 'public.orders', 'select');             -- false
+-- auth.users is deliberately NOT in this list: app_api cannot reach the auth
+-- schema (see section 15, "Account directory view"), so both admin user
+-- operations go through the two postgres-owned views.
 ```
 
 The old `payment_service` role is retired: `policies.sql` sets it `NOLOGIN`,

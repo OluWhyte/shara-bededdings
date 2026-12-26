@@ -2531,12 +2531,12 @@ app.put('/api/admin/orders/:id/status', requireAdmin, async (req, res) => {
 // ---------------------------------------------------------------------------
 // Admin user management
 // ---------------------------------------------------------------------------
-// Emails, confirmation state and the app_metadata role live in auth.users. The
-// API reads and updates that table through its own database role (accounts.js),
-// which policies.sql grants exactly `select on auth.users` and
-// `update (raw_app_meta_data) on auth.users`. Every route here is behind
-// requireAdmin, which checks the signed app_metadata claim before any query
-// runs.
+// Emails, confirmation state and the app_metadata role live in auth.users, which
+// the API never touches directly: its app_api role cannot reach the auth schema.
+// Reads go through public.account_directory and role writes through
+// public.account_roles, both postgres-owned views (accounts.js, schema.sql).
+// Every route here is behind requireAdmin, which checks the signed app_metadata
+// claim before any query runs.
 const USER_ROLES = ['customer', 'admin'];
 
 // All accounts, newest first, with profile details, account status and how

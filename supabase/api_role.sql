@@ -14,7 +14,10 @@
 --     (profiles, categories, products, product_sections, product_images,
 --     cart_items, orders, order_items, reviews, size_guide, material_info,
 --     landing_page_content, store_settings);
---   * select on auth.users for the admin user directory;
+--   * select on the postgres-owned view public.account_directory (schema.sql)
+--     for the admin user directory. Never auth.users directly: the auth schema
+--     belongs to supabase_admin, so app_api has no USAGE on it and any direct
+--     read fails with 42501 permission denied for schema auth;
 --   * select / update on the narrow updatable view public.account_roles (id,
 --     email, raw_app_meta_data - schema.sql) for role changes;
 --   * execute on public.is_admin().

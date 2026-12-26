@@ -251,12 +251,14 @@ more — every operation runs in the API inside one Postgres transaction.
 ## Users
 
 Account listings come from `auth.users`, which is not exposed through
-PostgREST. The API reads those columns with its own database role (`app_api`,
-`select on auth.users`), and role changes go through the narrow updatable view
-`public.account_roles` (`id`, `email`, `raw_app_meta_data`) — see `accounts.js`
-and `schema.sql`. Every route below is behind `requireAdmin`, which checks the
-signed `app_metadata.role` claim before any query runs; the view itself is
-revoked from `anon` and `authenticated`.
+PostgREST. The API's own database role (`app_api`) cannot read that table or
+even enter the `auth` schema, so both directions go through views owned by
+`postgres`: `public.account_directory` for the read (email, role, confirmation,
+`created_at`, `last_sign_in_at`) and the narrow updatable
+`public.account_roles` (`id`, `email`, `raw_app_meta_data`) for role changes —
+see `accounts.js` and `schema.sql`. Every route below is behind `requireAdmin`,
+which checks the signed `app_metadata.role` claim before any query runs; both
+views are revoked from `anon` and `authenticated`.
 
 ### `GET /api/admin/users`
 

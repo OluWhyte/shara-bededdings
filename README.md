@@ -84,8 +84,9 @@ AffordableComfort (affordablecomfort.ng)
   by the API when the review is written
 - Atomic order creation (`orders.createOrder`): pricing, stock check and
   decrement, order/item writes and cart clear in one transaction
-- Admin user directory read from `auth.users` by the API's own database role
-  (`app_api`); role changes go through the narrow `account_roles` view
+- Admin user directory read from `auth.users` through the `account_directory`
+  view (the API's own role `app_api` cannot reach the `auth` schema directly);
+  role changes go through the narrow `account_roles` view
 - JSON columns for flexible options (selected_options, colour variants)
 
 ## Security Model
@@ -367,8 +368,8 @@ the order stays unpaid on "Your orders" with a "Pay now" button that retries.
 
 1. Run `supabase/api_role.sql` with a long random password substituted for
    `CHANGE-ME-STRONG-PASSWORD`, then re-run `supabase/policies.sql` (its section
-   15 grants `app_api` the API tables, `select on auth.users`, the updatable
-   `account_roles` view and the `app_api_access` RLS policies). `schema.sql`,
+   15 grants `app_api` the API tables, the `account_directory` and updatable
+   `account_roles` views and the `app_api_access` RLS policies). `schema.sql`,
    `seed.sql` and `policies.sql` were already applied to the `shara-bededdings`
    project; this change also drops the old triggers and functions (the new
    code does not use them).
@@ -849,8 +850,9 @@ All three need the root `.env` (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`) and
    `dlnnvvnotebhcnhsnqxh`)
 2. Apply, in order:
    - `supabase/schema.sql` — tables, indexes, constraints, storage bucket, the
-     `account_roles` view and the drops of the old triggers/functions (no
-     triggers, no stored procedures: the API owns every operation)
+     `account_roles` / `account_directory` views and the drops of the old
+     triggers/functions (no triggers, no stored procedures: the API owns every
+     operation)
    - `supabase/seed.sql` — 7 categories, size guide, material care
    - `supabase/api_role.sql` — creates the API's own login role `app_api` (set a
      real password first)

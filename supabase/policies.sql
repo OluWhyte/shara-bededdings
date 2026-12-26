@@ -406,12 +406,16 @@ begin
   grant select, insert, update, delete on all tables in schema public to app_api;
   grant execute on function public.is_admin() to app_api;
 
-  -- auth.users is owned by Supabase Auth: app_api may READ it (the admin user
-  -- directory) but cannot be granted UPDATE on it. Role changes go through the
-  -- narrow updatable view public.account_roles (schema.sql), which exposes only
-  -- id, email and raw_app_meta_data and is not reachable from anon or
-  -- authenticated.
-  grant select on auth.users to app_api;
+  -- auth.users is owned by Supabase Auth and is never touched directly: the
+  -- auth schema belongs to supabase_admin and postgres has no grant option on
+  -- it, so `grant usage on schema auth` is a silent no-op and a table grant on
+  -- auth.users stays unreachable (42501 permission denied for schema auth);
+  -- RLS on auth.users has no policy for app_api either. Both directions go
+  -- through views owned by postgres (schema.sql), which run with the owner's
+  -- privileges: public.account_directory for the admin user list (select only)
+  -- and public.account_roles for role changes (select + update of
+  -- raw_app_meta_data). Neither is reachable from anon or authenticated.
+  grant select on public.account_directory to app_api;
   grant select, update on public.account_roles to app_api;
 end $$;
 

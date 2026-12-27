@@ -1,36 +1,68 @@
 import { useCallback, useEffect, useState } from 'react';
 import AdminLayout from '@/components/admin/AdminLayout';
 import AdminToast from '@/components/admin/AdminToast';
+import Badge from '@/components/ui/Badge';
 import Button from '@/components/ui/Button';
 import EmptyState from '@/components/ui/EmptyState';
 import { formatPrice, latestPaymentReference, toNumber, type Order } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { describeError, type FriendlyError } from '@/lib/errors';
+import { orderStatusTone, paymentStatusTone } from '@/lib/status';
 
 type TabStatus = 'all' | 'pending' | 'processing' | 'shipped' | 'delivered' | 'cancelled';
 
-const STATUS_BADGE: Record<string, string> = {
-  pending:    'bg-yellow-100 text-yellow-700',
-  processing: 'bg-blue-100 text-blue-700',
-  shipped:    'bg-purple-100 text-purple-700',
-  delivered:  'bg-green-100 text-green-700',
-  cancelled:  'bg-red-100 text-red-700',
+const STATUS_LABEL: Record<Order['status'], string> = {
+  pending: 'Pending',
+  processing: 'Processing',
+  shipped: 'Shipped',
+  delivered: 'Delivered',
+  cancelled: 'Cancelled'
 };
 
-const PAYMENT_BADGE: Record<string, string> = {
-  pending:  'bg-yellow-100 text-yellow-700',
-  paid:     'bg-green-100 text-green-700',
-  failed:   'bg-red-100 text-red-700',
-  refunded: 'bg-gray-100 text-gray-700',
+const PAYMENT_LABEL: Record<Order['payment_status'], string> = {
+  pending: 'Payment pending',
+  paid: 'Paid',
+  failed: 'Payment failed',
+  refunded: 'Refunded'
 };
 
-function StatusBadge({ value, type = 'order' }: { value: string; type?: 'order' | 'payment' }) {
-  const map = type === 'payment' ? PAYMENT_BADGE : STATUS_BADGE;
-  const cls = map[value] ?? 'bg-gray-100 text-gray-600';
+/** The single fulfilment step that moves an order forward; none once delivered/cancelled. */
+const NEXT_STEP: Partial<Record<Order['status'], { status: Order['status']; label: string }>> = {
+  pending: { status: 'processing', label: 'Mark processing' },
+  processing: { status: 'shipped', label: 'Mark shipped' },
+  shipped: { status: 'delivered', label: 'Mark delivered' }
+};
+
+/** Buttons share the row two-up on phones and shrink to their text from tablet up. */
+const ACTION_BUTTON = 'min-h-10 flex-1 whitespace-nowrap sm:min-h-8 sm:flex-none';
+
+/** How the customer paid: the gateway channel, or the fallback the order came in on. */
+function paymentMethodLabel(order: Order): string {
+  if (order.payment_channel) return order.payment_channel.replace(/_/g, ' ');
+  return order.payment_status === 'paid' ? 'Online' : 'WhatsApp';
+}
+
+/**
+ * The Cancel button is only offered while the order has not left the shop:
+ * `pending` (no money taken yet) and `processing` (accepted, not dispatched).
+ * Once it is `shipped` the courier has the parcel and it cannot be recalled —
+ * that case is a return/refund, not a cancellation — and `delivered`/`cancelled`
+ * orders are finished.
+ */
+function canCancelOrder(order: Order): boolean {
+  return order.status === 'pending' || order.status === 'processing';
+}
+
+/**
+ * A paid order that has already shipped or been delivered is closed with a
+ * refund instead of a cancellation: the stock is out, so there is nothing to
+ * put back. The money is refunded by hand in the Paystack dashboard; this only
+ * records `payment_status = 'refunded'` on the order.
+ */
+function canRefundOrder(order: Order): boolean {
   return (
-    <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ${cls}`}>
-      {value}
-    </span>
+    (order.status === 'shipped' || order.status === 'delivered') &&
+    order.payment_status === 'paid'
   );
 }
 
@@ -61,24 +93,37 @@ export default function AdminOrdersPage() {
 
   useEffect(() => { void loadAll(); }, [loadAll]);
 
-  async function updateStatus(orderId: string, status: string) {
-    const order = orders.find((o) => o.id === orderId);
-    if (!order) return;
+  async function saveOrder(
+    orderId: string,
+    updates: { status?: Order['status']; payment_status?: Order['payment_status'] },
+    successNotice: string
+  ) {
     setUpdatingOrderId(orderId);
     setError(null);
     setNotice(null);
     try {
       await authedFetch(`/api/admin/orders/${orderId}/status`, {
         method: 'PUT',
-        body: JSON.stringify({ status, payment_status: order.payment_status })
+        body: JSON.stringify(updates)
       });
       await loadAll();
-      setNotice('Order updated.');
+      setNotice(successNotice);
     } catch (caught) {
       setError(describeError(caught, 'Could not update the order.'));
     } finally {
       setUpdatingOrderId(null);
     }
+  }
+
+  async function updateStatus(orderId: string, status: Order['status']) {
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) return;
+    await saveOrder(orderId, { status, payment_status: order.payment_status }, 'Order updated.');
+  }
+
+  /** Records a refund the admin made by hand in Paystack; the status is untouched. */
+  async function markRefunded(orderId: string) {
+    await saveOrder(orderId, { payment_status: 'refunded' }, 'Order marked refunded.');
   }
 
   const tabCounts: Record<TabStatus, number> = {
@@ -131,14 +176,17 @@ export default function AdminOrdersPage() {
         onDismissNotice={() => setNotice(null)}
       />
 
-      {/* ── Status tabs ── */}
-      <div className="mt-6 flex gap-1 overflow-x-auto border-b border-line [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      {/* ── Status tabs ──
+          Phones scroll the strip edge-to-edge (negative margin cancels the page
+          padding) and each tab is a 44px touch target; from tablet up it sits
+          back inside the page grid. */}
+      <div className="-mx-4 mt-4 flex gap-1 overflow-x-auto border-b border-line px-4 [scrollbar-width:none] sm:mx-0 sm:mt-6 sm:px-0 [&::-webkit-scrollbar]:hidden">
         {TABS.map((tab) => (
           <button
             key={tab.id}
             type="button"
             onClick={() => setActiveTab(tab.id)}
-            className={`shrink-0 border-b-2 px-4 pb-3 pt-1 text-sm font-medium transition-colors ${
+            className={`flex min-h-11 shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 text-sm font-medium transition-colors sm:min-h-0 sm:px-4 sm:pb-3 sm:pt-1 ${
               activeTab === tab.id
                 ? 'border-ink text-ink'
                 : 'border-transparent text-muted hover:text-ink'
@@ -146,7 +194,7 @@ export default function AdminOrdersPage() {
           >
             {tab.label}
             {tabCounts[tab.id] > 0 && (
-              <span className={`ml-1.5 rounded-full px-1.5 py-0.5 text-[11px] font-semibold ${
+              <span className={`rounded-full px-1.5 py-0.5 text-[11px] font-semibold ${
                 activeTab === tab.id ? 'bg-ink text-white' : 'bg-canvas text-muted'
               }`}>
                 {tabCounts[tab.id]}
@@ -157,8 +205,8 @@ export default function AdminOrdersPage() {
       </div>
 
       {/* ── Search ── */}
-      <div className="mt-4 flex items-center gap-3">
-        <div className="flex h-9 flex-1 items-center rounded-control border border-line-strong bg-surface px-3 focus-within:border-ink sm:max-w-sm">
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <div className="flex h-10 w-full items-center rounded-control border border-line-strong bg-surface px-3 focus-within:border-ink sm:h-9 sm:w-auto sm:max-w-sm sm:flex-1">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="mr-2 h-4 w-4 shrink-0 text-faint" aria-hidden>
             <circle cx="11" cy="11" r="7" /><path d="m21 21-4.35-4.35" />
           </svg>
@@ -170,11 +218,29 @@ export default function AdminOrdersPage() {
             aria-label="Search orders"
             className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-faint"
           />
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch('')}
+              aria-label="Clear search"
+              className="-mr-1 ml-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-faint hover:bg-canvas hover:text-ink"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-3.5 w-3.5" aria-hidden>
+                <path d="M6 6l12 12M18 6L6 18" />
+              </svg>
+            </button>
+          )}
         </div>
+        <span className="hidden shrink-0 text-xs text-subtle sm:inline">
+          {filtered.length} of {orders.length} {orders.length === 1 ? 'order' : 'orders'}
+        </span>
       </div>
 
       {/* ── Order list ── */}
       <div className="mt-4 space-y-3">
+        {loading && filtered.length === 0 && (
+          <p className="py-12 text-center text-sm text-subtle">Loading orders…</p>
+        )}
         {!loading && filtered.length === 0 && (
           <EmptyState className="py-12">
             {search ? `No orders match "${search}".` : 'No orders in this category yet.'}
@@ -184,189 +250,231 @@ export default function AdminOrdersPage() {
         {filtered.map((order) => {
           const isUpdating = updatingOrderId === order.id;
           const ref = latestPaymentReference(order);
-          const canCancel = order.status !== 'cancelled' && order.status !== 'delivered';
+          const next = NEXT_STEP[order.status];
+          const canCancel = canCancelOrder(order);
+          const canRefund = canRefundOrder(order);
+          const items = order.order_items ?? [];
 
           return (
-            <div key={order.id} className="overflow-hidden rounded-panel border border-line bg-surface">
-
-              {/* Order header */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-canvas px-4 py-2.5">
-                <div className="flex flex-wrap items-center gap-4 text-xs text-muted">
-                  <span>
-                    <span className="font-medium text-ink">{order.email ?? 'Unknown customer'}</span>
-                    {order.phone && <span className="ml-1">· {order.phone}</span>}
-                  </span>
-                  <span>
-                    Date of order:{' '}
-                    <span className="font-medium text-ink">
+            <article
+              key={order.id}
+              className="overflow-hidden rounded-card border border-line bg-surface"
+            >
+              {/* Header — who ordered and where it stands. Status and payment are
+                  order-level, so they are shown once here, never per item. */}
+              <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 border-b border-line bg-canvas px-4 py-3 sm:px-5">
+                <div className="min-w-0 flex-1 basis-48">
+                  <p className="truncate text-sm font-semibold text-ink">
+                    {order.email ?? 'Unknown customer'}
+                  </p>
+                  <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
+                    <span className="font-mono text-faint">
+                      #{order.id.slice(0, 8).toUpperCase()}
+                    </span>
+                    <span>
                       {new Date(order.created_at).toLocaleDateString('en-NG', {
                         day: 'numeric', month: 'short', year: 'numeric'
                       })}
                     </span>
+                    {order.phone && <span>{order.phone}</span>}
+                  </p>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <Badge tone={orderStatusTone(order.status)}>{STATUS_LABEL[order.status]}</Badge>
+                  <Badge tone={paymentStatusTone(order.payment_status)}>
+                    {PAYMENT_LABEL[order.payment_status]}
+                  </Badge>
+                </div>
+              </div>
+
+              {/* Items — table layout: Product | Price | Payment | Status */}
+              {items.length === 0 ? (
+                <p className="px-4 py-4 text-sm text-subtle sm:px-5">
+                  No items recorded for this order.
+                </p>
+              ) : (
+                <div>
+                  {/* Column headers — desktop only */}
+                  <div className="hidden md:grid md:grid-cols-[1fr_auto_auto_auto] border-b border-line bg-canvas px-5 py-2 text-xs font-semibold uppercase tracking-wide text-muted">
+                    <span>Product</span>
+                    <span className="w-24 text-right">Price</span>
+                    <span className="w-28 text-center">Payment</span>
+                    <span className="w-24 text-center">Status</span>
+                  </div>
+                  <ul className="divide-y divide-line">
+                    {items.map((item) => (
+                      <li key={item.id} className="grid grid-cols-1 items-center gap-3 px-4 py-3 md:grid-cols-[1fr_auto_auto_auto] md:gap-4 md:px-5">
+                        {/* Product: image + name/qty */}
+                        <div className="flex min-w-0 items-center gap-3 md:gap-4">
+                          <div className="h-12 w-12 shrink-0 overflow-hidden rounded-control bg-canvas sm:h-14 sm:w-14">
+                            {item.products?.image_url ? (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img
+                                src={item.products.image_url}
+                                alt={item.products.name ?? ''}
+                                className="h-full w-full object-cover"
+                              />
+                            ) : (
+                              <div className="flex h-full w-full items-center justify-center">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} className="h-6 w-6 text-faint" aria-hidden>
+                                  <rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" />
+                                </svg>
+                              </div>
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <p className="break-words text-sm font-medium text-ink">
+                              {item.products?.name ?? 'Product no longer available'}
+                            </p>
+                            <p className="mt-0.5 text-xs text-muted">
+                              Qty {item.quantity}
+                              {item.selected_options && Object.keys(item.selected_options).length > 0 && (
+                                <span className="ml-2">
+                                  {Object.entries(item.selected_options)
+                                    .map(([k, v]) => `${k}: ${v}`)
+                                    .join(' · ')}
+                                </span>
+                              )}
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Price */}
+                        <div className="flex items-center justify-between md:block md:w-24 md:text-right">
+                          <span className="text-xs font-semibold uppercase tracking-wide text-muted md:hidden">Price</span>
+                          <div>
+                            <p className="text-sm font-semibold text-ink">
+                              {formatPrice(toNumber(item.price) * item.quantity, order.currency)}
+                            </p>
+                            {item.quantity > 1 && (
+                              <p className="mt-0.5 text-xs text-muted">
+                                {formatPrice(toNumber(item.price), order.currency)} each
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Payment method */}
+                        <div className="flex items-center justify-between md:block md:w-28 md:text-center">
+                          <span className="text-xs font-semibold uppercase tracking-wide text-muted md:hidden">Payment</span>
+                          <p className="text-sm text-ink">{paymentMethodLabel(order)}</p>
+                        </div>
+
+                        {/* Order status */}
+                        <div className="flex items-center justify-between md:block md:w-24 md:text-center">
+                          <span className="text-xs font-semibold uppercase tracking-wide text-muted md:hidden">Status</span>
+                          <Badge tone={orderStatusTone(order.status)}>{STATUS_LABEL[order.status]}</Badge>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Footer — totals first, then how and when it was paid. */}
+              <div className="space-y-2 border-t border-line bg-canvas px-4 py-3 sm:px-5">
+                <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs text-muted">
+                  <span>
+                    Subtotal{' '}
+                    <span className="font-medium text-ink">
+                      {formatPrice(toNumber(order.total) - toNumber(order.delivery_fee ?? 0), order.currency)}
+                    </span>
+                  </span>
+                  <span>
+                    Delivery{' '}
+                    <span className="font-medium text-ink">
+                      {formatPrice(order.delivery_fee ?? 0, order.currency)}
+                    </span>
+                  </span>
+                  <span className="ml-auto text-sm font-semibold text-ink">
+                    Total {formatPrice(order.total, order.currency)}
                   </span>
                 </div>
-                <span className="text-xs text-faint">
-                  Order ID: <span className="font-mono font-medium text-ink">{order.id.slice(0, 8).toUpperCase()}</span>
-                </span>
-              </div>
-
-              {/* Order items */}
-              {(order.order_items ?? []).map((item, idx) => (
-                <div
-                  key={item.id}
-                  className={`flex flex-wrap items-center gap-4 px-4 py-4 ${
-                    idx > 0 ? 'border-t border-dashed border-line' : ''
-                  }`}
-                >
-                  {/* Product image */}
-                  <div className="h-14 w-14 shrink-0 overflow-hidden rounded-control bg-canvas">
-                    {item.products?.image_url ? (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img src={item.products.image_url} alt={item.products.name ?? ''} className="h-full w-full object-cover" />
-                    ) : (
-                      <div className="flex h-full w-full items-center justify-center">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} className="h-6 w-6 text-faint" aria-hidden>
-                          <rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" />
-                        </svg>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Product details */}
-                  <div className="min-w-0 flex-1">
-                    <p className="font-medium text-ink">
-                      {item.products?.name ?? 'Product no longer available'}
-                    </p>
-                    <p className="mt-0.5 text-xs text-muted">
-                      Qty: {item.quantity}
-                      {item.selected_options && Object.keys(item.selected_options).length > 0 && (
-                        <span className="ml-2">
-                          {Object.entries(item.selected_options)
-                            .map(([k, v]) => `${k}: ${v}`)
-                            .join(' · ')}
-                        </span>
-                      )}
-                    </p>
-                  </div>
-
-                  {/* Price */}
-                  <div className="shrink-0 text-right">
-                    <p className="font-semibold text-ink">
-                      {formatPrice(toNumber(item.price) * item.quantity, order.currency)}
-                    </p>
-                    <p className="text-xs text-muted">
-                      {formatPrice(toNumber(item.price), order.currency)} each
-                    </p>
-                  </div>
-
-                  {/* Payment method */}
-                  <div className="shrink-0 text-sm text-muted">
-                    {order.payment_channel
-                      ? order.payment_channel.replace(/_/g, ' ')
-                      : order.payment_status === 'paid'
-                        ? 'Online'
-                        : 'WhatsApp'}
-                  </div>
-
-                  {/* Status */}
-                  <div className="shrink-0 text-center">
-                    <StatusBadge value={order.status} />
-                    <p className="mt-1 text-[10px] text-faint">
-                      {order.status === 'pending' && 'Awaiting payment'}
-                      {order.status === 'processing' && 'Being prepared'}
-                      {order.status === 'shipped' && 'On the way'}
-                      {order.status === 'delivered' && 'Delivered'}
-                      {order.status === 'cancelled' && 'Cancelled'}
-                    </p>
-                    {order.payment_status !== 'pending' && (
-                      <div className="mt-1">
-                        <StatusBadge value={order.payment_status} type="payment" />
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Actions — only on the first item row */}
-                  {idx === 0 && (
-                    <div className="flex shrink-0 flex-col gap-2">
-                      {/* Advance status */}
-                      {order.status === 'pending' && (
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          disabled={isUpdating}
-                          onClick={() => void updateStatus(order.id, 'processing')}
-                        >
-                          {isUpdating ? '…' : 'Mark processing'}
-                        </Button>
-                      )}
-                      {order.status === 'processing' && (
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          disabled={isUpdating}
-                          onClick={() => void updateStatus(order.id, 'shipped')}
-                        >
-                          {isUpdating ? '…' : 'Mark shipped'}
-                        </Button>
-                      )}
-                      {order.status === 'shipped' && (
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          disabled={isUpdating}
-                          onClick={() => void updateStatus(order.id, 'delivered')}
-                        >
-                          {isUpdating ? '…' : 'Mark delivered'}
-                        </Button>
-                      )}
-                      {/* Cancel */}
-                      {canCancel && (
-                        <Button
-                          variant="danger"
-                          size="sm"
-                          disabled={isUpdating}
-                          onClick={() => {
-                            if (window.confirm('Cancel this order? Stock will be returned.')) {
-                              void updateStatus(order.id, 'cancelled');
-                            }
-                          }}
-                        >
-                          Cancel order
-                        </Button>
-                      )}
-                      {/* WhatsApp enquiry */}
-                      <a
-                        href={`https://wa.me/2349021376882?text=Enquiry%20about%20order%20%23${order.id.slice(0, 8).toUpperCase()}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center justify-center gap-1.5 rounded-control border border-line px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:bg-canvas hover:text-ink"
-                      >
-                        <svg viewBox="0 0 24 24" fill="currentColor" className="h-3.5 w-3.5 text-[#25D366]" aria-hidden>
-                          <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 0 1-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 0 1-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 0 1 2.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0 0 12.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 0 0 5.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 0 0-3.48-8.413z" />
-                        </svg>
-                        WhatsApp
-                      </a>
-                    </div>
-                  )}
-                </div>
-              ))}
-
-              {/* Order footer — totals + ref */}
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-canvas px-4 py-2.5 text-xs text-muted">
-                <div className="flex flex-wrap gap-4">
-                  <span>Subtotal: <span className="font-medium text-ink">{formatPrice(toNumber(order.total) - toNumber(order.delivery_fee ?? 0), order.currency)}</span></span>
-                  <span>Delivery: <span className="font-medium text-ink">{formatPrice(order.delivery_fee ?? 0, order.currency)}</span></span>
-                  <span className="font-semibold text-ink">Total: {formatPrice(order.total, order.currency)}</span>
-                </div>
-                <div className="flex flex-wrap gap-4">
+                <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
+                  <span>
+                    Payment: <span className="text-ink">{paymentMethodLabel(order)}</span>
+                  </span>
                   {order.paid_at && (
-                    <span>Paid: {new Date(order.paid_at).toLocaleDateString('en-NG', { day: 'numeric', month: 'short', year: 'numeric' })}</span>
+                    <span>
+                      Paid{' '}
+                      <span className="text-ink">
+                        {new Date(order.paid_at).toLocaleDateString('en-NG', {
+                          day: 'numeric', month: 'short', year: 'numeric'
+                        })}
+                      </span>
+                    </span>
                   )}
-                  {ref && <span className="font-mono">Ref: {ref}</span>}
-                  {order.notes && <span>Note: {order.notes}</span>}
-                </div>
+                  {ref && (
+                    <span>
+                      Ref <span className="font-mono text-ink">{ref}</span>
+                    </span>
+                  )}
+                  {order.notes && (
+                    <span className="w-full break-words">
+                      Note: <span className="text-ink">{order.notes}</span>
+                    </span>
+                  )}
+                </p>
               </div>
-            </div>
+
+              {/* Actions — one bar per order, never one per item. On phones the
+                  buttons split the row; from tablet up they tuck to the right. */}
+              {(next || canCancel || canRefund) && (
+                <div className="flex flex-wrap gap-2 border-t border-line px-4 py-3 sm:justify-end sm:px-5">
+                  {next && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      className={ACTION_BUTTON}
+                      disabled={isUpdating}
+                      onClick={() => void updateStatus(order.id, next.status)}
+                    >
+                      {isUpdating ? 'Saving…' : next.label}
+                    </Button>
+                  )}
+                  {/* Cancel — pending / processing only */}
+                  {canCancel && (
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      className={ACTION_BUTTON}
+                      disabled={isUpdating}
+                      onClick={() => {
+                        const message =
+                          order.payment_status === 'paid'
+                            ? 'Cancel this order? Stock will be returned. It was paid online, so refund the customer in Paystack as well — cancelling only closes the order.'
+                            : 'Cancel this order? Stock will be returned.';
+                        if (window.confirm(message)) {
+                          void updateStatus(order.id, 'cancelled');
+                        }
+                      }}
+                    >
+                      {isUpdating ? 'Saving…' : 'Cancel order'}
+                    </Button>
+                  )}
+                  {/* Refund — replaces cancel once the parcel has shipped */}
+                  {canRefund && (
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      className={ACTION_BUTTON}
+                      disabled={isUpdating}
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            'Mark this order as refunded? Refund the money in your Paystack dashboard first — this only records it here and keeps the order status.'
+                          )
+                        ) {
+                          void markRefunded(order.id);
+                        }
+                      }}
+                    >
+                      {isUpdating ? 'Saving…' : 'Mark refunded'}
+                    </Button>
+                  )}
+                </div>
+              )}
+            </article>
           );
         })}
       </div>

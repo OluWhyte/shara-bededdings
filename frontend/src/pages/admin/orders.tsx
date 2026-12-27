@@ -262,15 +262,12 @@ export default function AdminOrdersPage() {
             >
               {/* Header — who ordered and where it stands. Status and payment are
                   order-level, so they are shown once here, never per item. */}
-              <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 border-b border-line bg-canvas px-4 py-3 sm:px-5">
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-line bg-canvas px-4 py-3 sm:px-5">
                 <div className="min-w-0 flex-1 basis-48">
                   <p className="truncate text-sm font-semibold text-ink">
                     {order.email ?? 'Unknown customer'}
                   </p>
                   <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
-                    <span className="font-mono text-faint">
-                      #{order.id.slice(0, 8).toUpperCase()}
-                    </span>
                     <span>
                       {new Date(order.created_at).toLocaleDateString('en-NG', {
                         day: 'numeric', month: 'short', year: 'numeric'
@@ -279,11 +276,13 @@ export default function AdminOrdersPage() {
                     {order.phone && <span>{order.phone}</span>}
                   </p>
                 </div>
-                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                  <Badge tone={orderStatusTone(order.status)}>{STATUS_LABEL[order.status]}</Badge>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
                   <Badge tone={paymentStatusTone(order.payment_status)}>
                     {PAYMENT_LABEL[order.payment_status]}
                   </Badge>
+                  <span className="font-mono text-xs text-faint">
+                    #{order.id.slice(0, 8).toUpperCase()}
+                  </span>
                 </div>
               </div>
 

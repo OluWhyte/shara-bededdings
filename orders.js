@@ -28,6 +28,30 @@ function toCents(value) {
   return Number.isFinite(amount) ? Math.round(amount * 100) : NaN;
 }
 
+// `orders.delivery_address` is the checkout snapshot (full_name / first_name /
+// last_name / phone / line1 ... country). Flattened here once so every response
+// that carries an order - the admin list, a customer's own history, the order
+// checkout just created, a status update - exposes the same `customer_name` and
+// `delivery_*` fields and the client never has to dig inside the jsonb.
+const ORDER_ADDRESS_COLUMNS = `
+    coalesce(
+      delivery_address->>'full_name',
+      nullif(trim(concat_ws(' ', delivery_address->>'first_name', delivery_address->>'last_name')), '')
+    ) as customer_name,
+    delivery_address->>'line1'       as delivery_line1,
+    delivery_address->>'line2'       as delivery_line2,
+    delivery_address->>'city'        as delivery_city,
+    delivery_address->>'region'      as delivery_region,
+    delivery_address->>'postal_code' as delivery_postal_code,
+    delivery_address->>'country'     as delivery_country,
+    delivery_address->>'phone'       as delivery_phone`;
+
+// `select *` plus ORDER_ADDRESS_COLUMNS: the shape every order read starts
+// from, so the admin list, the customer history and the user-detail history
+// cannot drift apart.
+const ORDER_SELECT = `select *,${ORDER_ADDRESS_COLUMNS}
+  from public.orders`;
+
 // The delivery settings singleton, read inside the caller's transaction so the
 // fee an order is priced with is the one in force when the order is written.
 async function readDeliverySettings(client) {
@@ -118,7 +142,7 @@ async function createOrder(actor, input = {}) {
          subtotal, tax, delivery_fee, total,
          delivery_address, billing_address, payment_method, notes
        ) values ($1, $2, $3, 'pending', 'pending', $4, true, $5, $6, $7, $8, $9, $10, $11, $12)
-       returning *`,
+       returning *,${ORDER_ADDRESS_COLUMNS}`,
       [
         actor.id,
         email,
@@ -206,7 +230,8 @@ async function setOrderStatus(orderId, updates = {}) {
 
     params.push(orderId);
     const { rows: updated } = await client.query(
-      `update public.orders set ${sets.join(', ')} where id = $${params.length} returning *`,
+      `update public.orders set ${sets.join(', ')} where id = $${params.length}
+       returning *,${ORDER_ADDRESS_COLUMNS}`,
       params
     );
 
@@ -275,7 +300,10 @@ async function expireUnpaidOrders(minutes) {
 // to null on product deletion).
 
 const PRODUCT_FULL = 'to_jsonb(p)';
-const PRODUCT_BRIEF = "jsonb_build_object('id', p.id, 'name', p.name, 'slug', p.slug)";
+// What the admin order list needs per item: enough to name and picture the
+// product without shipping the whole row (description, colour variants, ...).
+const PRODUCT_BRIEF =
+  "jsonb_build_object('id', p.id, 'name', p.name, 'slug', p.slug, 'image_url', p.image_url)";
 
 // Attaches `order_items` (each with its product) to plain order rows.
 async function attachOrderItems(orders, productShape = PRODUCT_FULL) {
@@ -299,11 +327,12 @@ async function attachOrderItems(orders, productShape = PRODUCT_FULL) {
 }
 
 // Orders for one customer, newest first, with items and full product rows.
+// Used by GET /api/orders, GET /api/orders/:userId and the admin user detail,
+// so it selects the same flattened address columns as the admin list.
 async function listOrdersForUser(userId, { productShape = PRODUCT_FULL } = {}) {
-  const orders = await db.query(
-    'select * from public.orders where user_id = $1 order by created_at desc',
-    [userId]
-  );
+  const orders = await db.query(`${ORDER_SELECT} where user_id = $1 order by created_at desc`, [
+    userId
+  ]);
   return attachOrderItems(orders, productShape);
 }
 
@@ -311,7 +340,7 @@ async function listOrdersForUser(userId, { productShape = PRODUCT_FULL } = {}) {
 // row limit), with items and the brief product shape the panel shows.
 async function listAllOrders({ status, limit } = {}) {
   const params = [];
-  let sql = 'select * from public.orders';
+  let sql = ORDER_SELECT;
   if (typeof status === 'string' && status.trim()) {
     params.push(status.trim());
     sql += ` where status = $${params.length}`;
@@ -353,6 +382,8 @@ module.exports = {
   listAllOrders,
   getOrderForVerify,
   attachOrderItems,
+  ORDER_ADDRESS_COLUMNS,
+  ORDER_SELECT,
   PRODUCT_BRIEF,
   PRODUCT_FULL
 };

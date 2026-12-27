@@ -219,6 +219,14 @@ export type Order = {
   user_id: string;
   email: string | null;
   phone: string | null;
+  customer_name: string | null;
+  delivery_line1: string | null;
+  delivery_line2: string | null;
+  delivery_city: string | null;
+  delivery_region: string | null;
+  delivery_postal_code: string | null;
+  delivery_country: string | null;
+  delivery_phone: string | null;
   status: 'pending' | 'processing' | 'shipped' | 'delivered' | 'cancelled';
   payment_status: 'pending' | 'paid' | 'failed' | 'refunded';
   currency?: CurrencyCode;

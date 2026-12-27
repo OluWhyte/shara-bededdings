@@ -37,7 +37,7 @@ type Props = {
 /** Label used for order, payment, account and product statuses. */
 export default function Badge({
   tone = 'neutral',
-  shape = 'pill',
+  shape = 'chip',
   className = '',
   children
 }: Props) {

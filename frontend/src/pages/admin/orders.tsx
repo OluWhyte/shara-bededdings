@@ -76,6 +76,7 @@ export default function AdminOrdersPage() {
   const [activeTab, setActiveTab] = useState<TabStatus>('all');
   const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [paymentFilter, setPaymentFilter] = useState<'all' | Order['payment_status']>('all');
 
   const loadAll = useCallback(async () => {
     if (!user || !isAdmin) return;
@@ -146,6 +147,7 @@ export default function AdminOrdersPage() {
 
   const filtered = orders
     .filter((o) => activeTab === 'all' || o.status === activeTab)
+    .filter((o) => paymentFilter === 'all' || o.payment_status === paymentFilter)
     .filter((o) => {
       if (!search.trim()) return true;
       const q = search.toLowerCase();
@@ -205,8 +207,8 @@ export default function AdminOrdersPage() {
       </div>
 
       {/* ── Search ── */}
-      <div className="mt-4 flex flex-wrap items-center gap-3">
-        <div className="flex h-10 w-full items-center rounded-control border border-line-strong bg-surface px-3 focus-within:border-ink sm:h-9 sm:w-auto sm:max-w-sm sm:flex-1">
+      <div className="mt-4 flex items-center gap-2 sm:gap-3">
+        <div className="flex h-10 min-w-0 flex-1 items-center rounded-control border border-line-strong bg-surface px-3 focus-within:border-ink sm:h-9">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="mr-2 h-4 w-4 shrink-0 text-faint" aria-hidden>
             <circle cx="11" cy="11" r="7" /><path d="m21 21-4.35-4.35" />
           </svg>
@@ -214,7 +216,7 @@ export default function AdminOrdersPage() {
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search by ID, email, product…"
+            placeholder="Search orders…"
             aria-label="Search orders"
             className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-faint"
           />
@@ -231,9 +233,17 @@ export default function AdminOrdersPage() {
             </button>
           )}
         </div>
-        <span className="hidden shrink-0 text-xs text-subtle sm:inline">
-          {filtered.length} of {orders.length} {orders.length === 1 ? 'order' : 'orders'}
-        </span>
+        <select
+          value={paymentFilter}
+          onChange={(e) => setPaymentFilter(e.target.value as typeof paymentFilter)}
+          aria-label="Filter by payment status"
+          className="h-10 w-32 shrink-0 rounded-control border border-line-strong bg-surface px-2 text-sm text-ink outline-none focus:border-ink sm:h-9 sm:w-40"
+        >
+          <option value="all">All payments</option>
+          <option value="pending">Unpaid</option>
+          <option value="paid">Paid</option>
+          <option value="refunded">Refunded</option>
+        </select>
       </div>
 
       {/* ── Order list ── */}
@@ -260,29 +270,53 @@ export default function AdminOrdersPage() {
               key={order.id}
               className="overflow-hidden rounded-card border border-line bg-surface"
             >
-              {/* Header — who ordered and where it stands. Status and payment are
-                  order-level, so they are shown once here, never per item. */}
-              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-line bg-canvas px-4 py-3 sm:px-5">
-                <div className="min-w-0 flex-1 basis-48">
-                  <p className="truncate text-sm font-semibold text-ink">
+              {/* Header — stacked on mobile, two-column on desktop */}
+              <div className="border-b border-line bg-canvas px-4 py-3 sm:px-5">
+                {/* Mobile: everything line by line */}
+                <div className="flex flex-col gap-0.5 sm:hidden">
+                  {order.customer_name && (
+                    <p className="text-sm font-semibold text-ink">{order.customer_name}</p>
+                  )}
+                  <p className={`break-all text-xs ${order.customer_name ? 'text-muted' : 'font-semibold text-ink'}`}>
                     {order.email ?? 'Unknown customer'}
                   </p>
-                  <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
-                    <span>
-                      {new Date(order.created_at).toLocaleDateString('en-NG', {
-                        day: 'numeric', month: 'short', year: 'numeric'
-                      })}
-                    </span>
-                    {order.phone && <span>{order.phone}</span>}
+                  {order.phone && <p className="text-xs text-muted">{order.phone}</p>}
+                  <p className="text-xs text-muted">
+                    {new Date(order.created_at).toLocaleDateString('en-NG', {
+                      day: 'numeric', month: 'short', year: 'numeric'
+                    })}
                   </p>
+                  <p className="text-xs text-muted">
+                    Order ID: <span className="font-mono font-medium text-ink">{order.id.slice(0, 8).toUpperCase()}</span>
+                  </p>
+                  <div className="mt-1 flex flex-wrap gap-1.5">
+                    <Badge tone={orderStatusTone(order.status)}>{STATUS_LABEL[order.status]}</Badge>
+                    <Badge tone={paymentStatusTone(order.payment_status)}>{PAYMENT_LABEL[order.payment_status]}</Badge>
+                  </div>
                 </div>
-                <div className="flex shrink-0 flex-wrap items-center gap-2">
-                  <Badge tone={paymentStatusTone(order.payment_status)}>
-                    {PAYMENT_LABEL[order.payment_status]}
-                  </Badge>
-                  <span className="font-mono text-xs text-faint">
-                    #{order.id.slice(0, 8).toUpperCase()}
-                  </span>
+                {/* Desktop: left info, right ID + badges */}
+                <div className="hidden sm:flex sm:items-center sm:justify-between sm:gap-3">
+                  <div className="min-w-0">
+                    {order.customer_name && (
+                      <p className="truncate text-sm font-semibold text-ink">{order.customer_name}</p>
+                    )}
+                    <p className={`truncate text-sm ${order.customer_name ? 'text-muted' : 'font-semibold text-ink'}`}>
+                      {order.email ?? 'Unknown customer'}
+                    </p>
+                    <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
+                      <span>{new Date(order.created_at).toLocaleDateString('en-NG', { day: 'numeric', month: 'short', year: 'numeric' })}</span>
+                      {order.phone && <span>{order.phone}</span>}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 flex-col items-end gap-1.5">
+                    <span className="text-xs text-muted">
+                      Order ID: <span className="font-mono font-medium text-ink">{order.id.slice(0, 8).toUpperCase()}</span>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <Badge tone={orderStatusTone(order.status)}>{STATUS_LABEL[order.status]}</Badge>
+                      <Badge tone={paymentStatusTone(order.payment_status)}>{PAYMENT_LABEL[order.payment_status]}</Badge>
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -294,17 +328,17 @@ export default function AdminOrdersPage() {
               ) : (
                 <div>
                   {/* Column headers — desktop only */}
-                  <div className="hidden md:grid md:grid-cols-[1fr_auto_auto_auto] border-b border-line bg-canvas px-5 py-2 text-xs font-semibold uppercase tracking-wide text-muted">
+                  <div className="hidden md:grid md:grid-cols-[1fr_120px_140px_110px] border-b border-line bg-canvas px-5 py-2 text-xs font-semibold uppercase tracking-wide text-muted">
                     <span>Product</span>
-                    <span className="w-24 text-right">Price</span>
-                    <span className="w-28 text-center">Payment</span>
-                    <span className="w-24 text-center">Status</span>
+                    <span className="text-right">Price</span>
+                    <span className="text-center">Payment</span>
+                    <span className="text-center">Status</span>
                   </div>
                   <ul className="divide-y divide-line">
                     {items.map((item) => (
-                      <li key={item.id} className="grid grid-cols-1 items-center gap-3 px-4 py-3 md:grid-cols-[1fr_auto_auto_auto] md:gap-4 md:px-5">
+                      <li key={item.id} className="grid grid-cols-[1fr_auto] items-center gap-3 px-4 py-3 md:grid-cols-[1fr_120px_140px_110px] md:gap-0 md:px-5">
                         {/* Product: image + name/qty */}
-                        <div className="flex min-w-0 items-center gap-3 md:gap-4">
+                        <div className="flex min-w-0 items-center gap-3">
                           <div className="h-12 w-12 shrink-0 overflow-hidden rounded-control bg-canvas sm:h-14 sm:w-14">
                             {item.products?.image_url ? (
                               // eslint-disable-next-line @next/next/no-img-element
@@ -338,8 +372,8 @@ export default function AdminOrdersPage() {
                           </div>
                         </div>
 
-                        {/* Price */}
-                        <div className="flex items-center justify-between md:block md:w-24 md:text-right">
+                        {/* Price — mobile: right of image block; desktop: fixed 120px right-aligned */}
+                        <div className="flex items-center justify-between md:block md:text-right">
                           <span className="text-xs font-semibold uppercase tracking-wide text-muted md:hidden">Price</span>
                           <div>
                             <p className="text-sm font-semibold text-ink">
@@ -353,15 +387,13 @@ export default function AdminOrdersPage() {
                           </div>
                         </div>
 
-                        {/* Payment method */}
-                        <div className="flex items-center justify-between md:block md:w-28 md:text-center">
-                          <span className="text-xs font-semibold uppercase tracking-wide text-muted md:hidden">Payment</span>
+                        {/* Payment method — desktop only, fixed 140px centred */}
+                        <div className="hidden md:block md:text-center">
                           <p className="text-sm text-ink">{paymentMethodLabel(order)}</p>
                         </div>
 
-                        {/* Order status */}
-                        <div className="flex items-center justify-between md:block md:w-24 md:text-center">
-                          <span className="text-xs font-semibold uppercase tracking-wide text-muted md:hidden">Status</span>
+                        {/* Order status — desktop only, fixed 110px centred */}
+                        <div className="hidden md:flex md:items-center md:justify-center">
                           <Badge tone={orderStatusTone(order.status)}>{STATUS_LABEL[order.status]}</Badge>
                         </div>
                       </li>
@@ -384,6 +416,17 @@ export default function AdminOrdersPage() {
                     <span className="font-medium text-ink">
                       {formatPrice(order.delivery_fee ?? 0, order.currency)}
                     </span>
+                    {(() => {
+                      const parts = [
+                        order.customer_name,
+                        order.delivery_line1,
+                        order.delivery_line2,
+                        order.delivery_city,
+                        order.delivery_region,
+                        order.delivery_country,
+                      ].filter(Boolean).join(', ');
+                      return parts ? <span className="ml-1 break-words text-muted">— {parts}</span> : null;
+                    })()}
                   </span>
                   <span className="ml-auto text-sm font-semibold text-ink">
                     Total {formatPrice(order.total, order.currency)}

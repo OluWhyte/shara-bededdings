@@ -428,10 +428,15 @@ export default function AdminOrdersPage() {
                       return parts ? <span className="ml-1 break-words text-muted">— {parts}</span> : null;
                     })()}
                   </span>
-                  <span className="ml-auto text-sm font-semibold text-ink">
+                  {/* Total: inline on desktop, own line on mobile */}
+                  <span className="hidden sm:ml-auto sm:inline sm:text-sm sm:font-semibold sm:text-ink">
                     Total {formatPrice(order.total, order.currency)}
                   </span>
                 </div>
+                {/* Total on its own line — mobile only */}
+                <p className="text-sm font-semibold text-ink sm:hidden">
+                  Total {formatPrice(order.total, order.currency)}
+                </p>
                 <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
                   <span>
                     Payment: <span className="text-ink">{paymentMethodLabel(order)}</span>

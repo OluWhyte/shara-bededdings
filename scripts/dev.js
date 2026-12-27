@@ -110,9 +110,14 @@ async function main() {
   }
 
   if (!apiAlreadyRunning) {
+    // --watch restarts the API whenever a server-side module changes (server.js,
+    // orders.js, db.js, ...). Without it an edited orders.js kept serving the old
+    // SQL from the long-running process while Next hot-reloaded the storefront,
+    // so the panel rendered fields the API no longer sent. Node watches the
+    // modules the process actually loaded, so the storefront is untouched.
     track(
       'API',
-      spawn(process.execPath, ['server.js'], {
+      spawn(process.execPath, ['--watch', 'server.js'], {
         cwd: ROOT,
         stdio: 'inherit',
         env: { ...process.env, PORT: String(apiPort) }

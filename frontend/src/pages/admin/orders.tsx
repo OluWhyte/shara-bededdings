@@ -272,24 +272,26 @@ export default function AdminOrdersPage() {
             >
               {/* Header — stacked on mobile, two-column on desktop */}
               <div className="border-b border-line bg-canvas px-4 py-3 sm:px-5">
-                {/* Mobile: everything line by line */}
-                <div className="flex flex-col gap-0.5 sm:hidden">
-                  {order.customer_name && (
-                    <p className="text-sm font-semibold text-ink">{order.customer_name}</p>
-                  )}
-                  <p className={`break-all text-xs ${order.customer_name ? 'text-muted' : 'font-semibold text-ink'}`}>
-                    {order.email ?? 'Unknown customer'}
-                  </p>
-                  {order.phone && <p className="text-xs text-muted">{order.phone}</p>}
-                  <p className="text-xs text-muted">
-                    {new Date(order.created_at).toLocaleDateString('en-NG', {
-                      day: 'numeric', month: 'short', year: 'numeric'
-                    })}
-                  </p>
-                  <p className="text-xs text-muted">
-                    Order ID: <span className="font-mono font-medium text-ink">{order.id.slice(0, 8).toUpperCase()}</span>
-                  </p>
-                  <div className="mt-1 flex flex-wrap gap-1.5">
+                {/* Mobile: left info + right ID/badges */}
+                <div className="flex items-start justify-between gap-3 sm:hidden">
+                  <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                    {order.customer_name && (
+                      <p className="text-sm font-semibold text-ink">{order.customer_name}</p>
+                    )}
+                    <p className={`break-all text-xs ${order.customer_name ? 'text-muted' : 'font-semibold text-ink'}`}>
+                      {order.email ?? 'Unknown customer'}
+                    </p>
+                    {order.phone && <p className="text-xs text-muted">{order.phone}</p>}
+                    <p className="text-xs text-muted">
+                      {new Date(order.created_at).toLocaleDateString('en-NG', {
+                        day: 'numeric', month: 'short', year: 'numeric'
+                      })}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 flex-col items-end gap-1.5">
+                    <p className="text-xs text-muted">
+                      Order ID: <span className="font-mono font-medium text-ink">{order.id.slice(0, 8).toUpperCase()}</span>
+                    </p>
                     <Badge tone={orderStatusTone(order.status)}>{STATUS_LABEL[order.status]}</Badge>
                     <Badge tone={paymentStatusTone(order.payment_status)}>{PAYMENT_LABEL[order.payment_status]}</Badge>
                   </div>

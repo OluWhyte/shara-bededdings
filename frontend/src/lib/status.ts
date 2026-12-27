@@ -17,5 +17,7 @@ export function orderStatusTone(status: string): BadgeTone {
 export function paymentStatusTone(status: string): BadgeTone {
   if (status === 'paid') return 'success';
   if (status === 'pending') return 'warning';
+  // A refund is a completed outcome, not a failure.
+  if (status === 'refunded') return 'neutral';
   return 'danger';
 }

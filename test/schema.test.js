@@ -146,6 +146,33 @@ test('cancelling an order restores its stock exactly once, in the same transacti
   assert.match(ordersModule, /stock_quantity = p\.stock_quantity \+ totals\.quantity/);
 });
 
+test('every order response carries the flattened customer name and delivery address', () => {
+  // delivery_address is flattened once (ORDER_ADDRESS_COLUMNS) and every read and
+  // write path selects it, so the admin panel, the customer history and checkout
+  // all receive customer_name / delivery_* instead of reading the jsonb.
+  assert.match(
+    ordersModule,
+    /const ORDER_ADDRESS_COLUMNS = `[\s\S]*as customer_name[\s\S]*as delivery_line1[\s\S]*as delivery_country[\s\S]*as delivery_phone`;/
+  );
+  assert.match(
+    ordersModule,
+    /const ORDER_SELECT = `select \*,\$\{ORDER_ADDRESS_COLUMNS\}[\s\S]*from public\.orders`;/
+  );
+  // Both list reads start from ORDER_SELECT, so they cannot drift apart.
+  assert.match(
+    ordersModule,
+    /db\.query\(`\$\{ORDER_SELECT\} where user_id = \$1 order by created_at desc`/
+  );
+  assert.match(ordersModule, /let sql = ORDER_SELECT;/);
+  // The insert (checkout) and the status update return the same shape as a read.
+  const returning = ordersModule.match(/returning \*,?\s*\$\{ORDER_ADDRESS_COLUMNS\}/g) || [];
+  assert.equal(
+    returning.length,
+    2,
+    'createOrder and setOrderStatus must return the flattened delivery fields'
+  );
+});
+
 test('the abandoned-checkout sweep cancels only unpaid orders that reserved stock', () => {
   assert.match(ordersModule, /async function expireUnpaidOrders\(minutes\)/);
   assert.match(ordersModule, /status = 'pending'/);

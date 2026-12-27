@@ -41,7 +41,22 @@ The admin functionality has two layers:
     as "Gateway confirmed NGN 1.00 for SB-…, but the order total is NGN 5000.00 -
     the order was not marked paid. Reconcile or refund by hand.", so the money
     can be reconciled instead of disappearing. Setting an order to `cancelled`
-    puts its stock back automatically (exactly once).
+    puts its stock back automatically (exactly once). **Cancel order** is only
+    offered while an order is `pending` or `processing` — once it is `shipped`
+    the parcel is with the courier and the order can no longer be cancelled,
+    and a `delivered`/`cancelled` order is finished. Cancelling a paid order
+    asks for confirmation that the refund is done in Paystack, because the
+    button only closes the order and returns stock; it does not move money.
+    Shipped and delivered orders that were paid show **Mark refunded** instead,
+    which records `payment_status = 'refunded'` (the order keeps its status)
+    after the refund is made by hand. Status tabs (with counts) and a search box
+    filter the list by fulfilment status, order ID, email, phone or product
+    name. Each order is one card: a header with the customer, order ID, date and
+    status badges, one line per product (thumbnail, name, quantity, line price),
+    a footer with the totals and payment details, and a single action bar — so
+    the badges and buttons appear once per order, never once per item. The card
+    lays out for phones (tabs scroll, buttons share a row), tablets beside the
+    sidebar, and wide desktop screens.
   - **`/admin/users`** — every account (email, name, phone, role, email
     verification, sign-up date, last sign-in, order count), searchable by email,
     name or phone. **View details** opens one account: profile editor (name,
@@ -221,7 +236,13 @@ Removes one `product_images` row and its Storage object. Returns
 ### `GET /api/admin/orders`
 
 All orders, newest first, each with `order_items` and the joined `products`.
-Optional `?status=` and `?limit=`.
+Each item's product is the brief shape the list needs — `id`, `name`, `slug`
+and `image_url` — not the whole product row. Every order also carries the
+flattened delivery fields (`customer_name`, `delivery_line1`, `delivery_line2`,
+`delivery_city`, `delivery_region`, `delivery_postal_code`, `delivery_country`,
+`delivery_phone`) selected from `delivery_address` by `ORDER_ADDRESS_COLUMNS` in
+`orders.js` — the same fragment the customer history and the write routes use,
+so the panel never reads the jsonb itself. Optional `?status=` and `?limit=`.
 
 ### `PUT /api/admin/orders/:id/status`
 

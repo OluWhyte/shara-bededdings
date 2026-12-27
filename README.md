@@ -189,6 +189,15 @@ publishable key held by the storefront still only ever reaches the `anon` and
 | `GET /api/products/:productId/review-eligibility` | `signed-in` | `{ can_review, has_open_order }` for the product page's review form |
 | `POST /api/reviews` | `signed-in` | Submit a review (requires a delivered order for that product) |
 
+Every response that carries an order — `POST /api/orders`, `GET /api/orders`,
+`GET /api/orders/:userId`, `GET /api/admin/orders`, `PUT /api/admin/orders/:id/status`
+and the order list inside `GET /api/admin/users/:id` — includes the same flattened
+delivery fields next to the row: `customer_name` (the `delivery_address.full_name`
+snapshot, else `first_name` + `last_name`) plus `delivery_line1`, `delivery_line2`,
+`delivery_city`, `delivery_region`, `delivery_postal_code`, `delivery_country` and
+`delivery_phone`. They are selected by `ORDER_ADDRESS_COLUMNS` in `orders.js`; the
+raw `delivery_address` jsonb is still returned unchanged.
+
 `GET /api/products` returns `{ items, total, page, page_size, total_pages, facets }`.
 `facets` lists the available filter values plus the price range, stock count and
 sale count for the current category/search scope. `sort` accepts `newest`,
@@ -743,7 +752,10 @@ npm run dev
 | Storefront | `npm run dev` (root launcher) or `npm run dev` in `frontend/` | http://localhost:3000 |
 
 `npm run dev` at the root is a small launcher (`scripts/dev.js`) that runs
-`node server.js` and `next dev` side by side and stops both on Ctrl+C. The
+`node --watch server.js` and `next dev` side by side and stops both on Ctrl+C.
+The API watches the modules it loaded, so editing `server.js`, `orders.js`, … in
+dev restarts it automatically while Next hot-reloads the storefront — without
+that, a long-running API keeps serving its old SQL from memory. The
 storefront uses Next's default port **3000** and automatically moves to the next
 free port if something else is already on 3000 — the port is not pinned. To pick
 a port yourself:

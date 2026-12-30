@@ -126,7 +126,9 @@ test('server.js has no PostgREST data access left (no .rpc, no req.db)', () => {
 
 test('order creation locks products, decrements stock and clears the cart in one transaction', () => {
   assert.match(ordersModule, /async function createOrder\(actor, input = \{\}\)/);
-  assert.match(ordersModule, /select \* from public\.products where id = \$1 for update/);
+  // The lock is taken on the product row itself (the category join only names
+  // the category the line snapshot records).
+  assert.match(ordersModule, /from public\.products p\s+left join public\.categories c[\s\S]*?where p\.id = \$1\s+for update of p/);
   assert.match(ordersModule, /stock_quantity = stock_quantity - \$1/);
   assert.match(ordersModule, /delete from public\.cart_items where user_id = \$1/);
   assert.match(ordersModule, /db\.withTransaction\(/);
@@ -238,6 +240,143 @@ test('order_items.product_id is nullable so products with orders can be deleted'
   const orderItemsTable = schema.slice(start, end);
   assert.match(orderItemsTable, /product_id uuid references public\.products\(id\) on delete set null/);
   assert.doesNotMatch(orderItemsTable, /product_id uuid not null/);
+});
+
+test('order lines snapshot the product so history survives a deletion', () => {
+  // The line is self-contained (Shopify's line_item model): the name, sku, brand,
+  // size, colour and photo are copied onto order_items at checkout, so a product
+  // that is renamed, repriced or deleted later cannot rewrite or blank an order.
+  const start = schema.indexOf('create table if not exists public.order_items');
+  const end = schema.indexOf('-- Size guide', start);
+  assert.ok(start !== -1 && end > start, 'order_items table definition not found');
+  const orderItemsTable = schema.slice(start, end);
+  for (const column of [
+    'product_name text',
+    'product_slug text',
+    'product_sku text',
+    'product_brand text',
+    'product_size text',
+    'product_color text',
+    'product_image_url text',
+    'product_snapshot jsonb'
+  ]) {
+    assert.ok(orderItemsTable.includes(column), `order_items should define: ${column}`);
+  }
+
+  // Databases created before the snapshot columns existed get them here.
+  for (const column of [
+    'product_name',
+    'product_slug',
+    'product_sku',
+    'product_brand',
+    'product_size',
+    'product_color',
+    'product_image_url'
+  ]) {
+    assert.match(
+      schema,
+      new RegExp(`alter table public\\.order_items add column if not exists ${column} text`, 'i'),
+      `schema.sql should add order_items.${column} to existing databases`
+    );
+  }
+  assert.match(
+    schema,
+    /alter table public\.order_items add column if not exists product_snapshot jsonb/i,
+    'schema.sql should add order_items.product_snapshot to existing databases'
+  );
+  // …and their existing lines are backfilled from the product row while it lasts.
+  assert.match(
+    schema,
+    /update public\.order_items oi\s+set product_name = coalesce\(oi\.product_name, p\.name\)[\s\S]*product_image_url = coalesce\(oi\.product_image_url, p\.image_url\)\s+from public\.products p\s+where p\.id = oi\.product_id\s+and oi\.product_name is null/i
+  );
+  // Lines written before product_snapshot get the whole public product page,
+  // shaped like orders.lineProductSnapshot() with the blanks stripped.
+  assert.match(
+    schema,
+    /set product_snapshot = jsonb_strip_nulls\(jsonb_build_object\([\s\S]*'category', nullif\(btrim\(c\.name\), ''\)[\s\S]*'color_variants', case[\s\S]*from public\.products p\s+left join public\.categories c on c\.id = p\.category_id\s+where p\.id = oi\.product_id\s+and oi\.product_snapshot is null/i
+  );
+
+  // createOrder copies the values off the product row it already locked.
+  assert.match(ordersModule, /product_name: product\.name/);
+  assert.match(ordersModule, /product_sku: product\.sku/);
+  // The photo is resolved (chosen colour's swatch photo, hero, first gallery
+  // photo, any colour photo) rather than copied from the hero column alone, so a
+  // product added with gallery photos and no hero still carries a picture.
+  assert.match(
+    ordersModule,
+    /const lineImage = await resolveLinePhoto\(client, product, item\.selected_options\)/
+  );
+  assert.match(ordersModule, /product_image_url: lineImage/);
+  // …and the rest of the public product page rides along in the snapshot, with
+  // the category read off the join the locked select does.
+  assert.match(ordersModule, /product_snapshot: lineProductSnapshot\(product, lineImage\)/);
+  assert.match(
+    ordersModule,
+    /left join public\.categories c on c\.id = p\.category_id[\s\S]*for update of p/
+  );
+  // The insert writes the fixed column list, adding product_snapshot only once
+  // schema.sql has been applied (the API role cannot run DDL itself).
+  assert.match(
+    ordersModule,
+    /const columns = withSnapshot \? \[\.\.\.LINE_COLUMNS, 'product_snapshot'\] : LINE_COLUMNS/
+  );
+  assert.match(ordersModule, /insert into public\.order_items \(order_id, \$\{columns\.join\(', '\)\}\)/);
+  assert.match(ordersModule, /const withSnapshot = await lineSnapshotColumnReady\(\)/);
+  assert.match(
+    ordersModule,
+    /from information_schema\.columns[\s\S]*column_name = 'product_snapshot'/
+  );
+
+  // A line whose product is gone still answers with the snapshot, flagged as a
+  // dead reference (Shopify's productExists) instead of returning null. The
+  // snapshot column wins over the individual columns, and the charged price wins
+  // over the catalogue price the snapshot recorded.
+  assert.match(ordersModule, /function historicProduct\(item\)/);
+  assert.match(
+    ordersModule,
+    /return \{ \.\.\.columns, \.\.\.snapshot, id: null, price: item\.price, deleted: true \}/
+  );
+  assert.match(ordersModule, /if \(!item\.products\) item\.products = historicProduct\(item\)/);
+  // …and the read path never names the new column in SQL, so the order pages
+  // keep working while the column is still pending.
+  assert.doesNotMatch(ordersModule, /oi\.product_snapshot/);
+});
+
+test('deleting a product removes every photo except the ones order lines show', () => {
+  // Each order line snapshots the ONE photo it renders (product_image_url), so
+  // those files must outlive the product row - and everything else the product
+  // uploaded (the rest of the gallery, colour swatches nothing ordered) must not
+  // be left behind in the bucket. Both lists have to be read before the delete:
+  // `on delete set null` clears order_items.product_id.
+  assert.match(catalogModule, /array_agg\(distinct product_image_url\)/);
+  assert.match(catalogModule, /filter \(where product_image_url is not null\)/);
+  assert.match(catalogModule, /orderPhotoUrls: ordered\[0\]\.photos/);
+
+  const keepAt = serverSource.indexOf('const keep = new Set(removed.orderPhotoUrls);');
+  const cleanupAt = serverSource.indexOf('await removeUploadedObjects(req.storage, [...urls]);');
+  assert.ok(
+    keepAt !== -1 && cleanupAt > keepAt,
+    'the delete route should subtract the photos orders show before cleaning up'
+  );
+
+  // No blanket "ordered product keeps all its files" skip in the product route:
+  // an ordered product still gets its unreferenced gallery files removed.
+  const routeAt = serverSource.indexOf("app.delete('/api/admin/products/:id', requireAdmin");
+  const nextRouteAt = serverSource.indexOf('app.delete(', routeAt + 1);
+  const productDeleteRoute = serverSource.slice(routeAt, nextRouteAt);
+  assert.ok(routeAt !== -1 && nextRouteAt > routeAt);
+  assert.ok(!/orderedLines === 0/.test(productDeleteRoute));
+
+  // Removing a single gallery photo follows the same rule: the row goes, the
+  // file stays when an order line snapshots that exact URL.
+  assert.match(
+    catalogModule,
+    /select count\(\*\)::int as lines from public\.order_items where product_image_url = \$1/
+  );
+  assert.match(
+    serverSource,
+    /if \(removed\.orderedLines === 0\) await removeUploadedObjects\(req\.storage, \[removed\.url\]\);/
+  );
 });
 
 test('cart_items has a unique per-user, per-product index', () => {
@@ -447,6 +586,204 @@ test('the admin directory reads auth.users through the postgres-owned account_di
   assert.doesNotMatch(accountsModule, /from auth\.users/);
 });
 
+// ---------------------------------------------------------------------------
+// Shop categories
+// ---------------------------------------------------------------------------
+// The category list is shop content, seeded by supabase/seed.sql: the storefront
+// tiles, the category pages, the size guide groups and the admin product form
+// all read the same rows. The tests pin the list and the migration path so a
+// category cannot silently disappear or be orphaned from its products.
 
+const SEED_CATEGORIES = [
+  ['Bedsheets', 'bedsheets'],
+  ['Duvet Sets', 'duvet-sets'],
+  ['Mattresses', 'mattresses'],
+  ['Mattress Toppers', 'mattress-toppers'],
+  ['Mattress Protectors', 'mattress-protectors'],
+  ['Pillows', 'pillows'],
+  ['Towels', 'towels'],
+  ['Blankets', 'blankets'],
+  ['Rugs & Mats', 'rugs-mats'],
+  ['Curtains', 'curtains'],
+  ['Window Blinds', 'window-blinds'],
+  ['Combos & Bundles', 'combos-bundles']
+];
+const RETIRED_CATEGORIES = [
+  'sheet-sets',
+  'duvets-covers',
+  'pillowcases',
+  'throws-blankets',
+  'interior-decor'
+];
 
+test('seed.sql seeds the 12 shop categories in display order', () => {
+  const seed = read('supabase/seed.sql');
+  const start = seed.indexOf('insert into public.categories');
+  const block = seed.slice(start, seed.indexOf('on conflict (slug) do update', start));
+  const rows = [...block.matchAll(/\('([^']+)',\s*'([a-z0-9-]+)',\s*'([^']*)',\s*(\d+)\)/g)].map(
+    (match) => ({
+      name: match[1],
+      slug: match[2],
+      description: match[3],
+      sort_order: Number(match[4])
+    })
+  );
 
+  assert.deepEqual(rows.map((row) => row.name), SEED_CATEGORIES.map(([name]) => name));
+  assert.deepEqual(rows.map((row) => row.slug), SEED_CATEGORIES.map(([, slug]) => slug));
+  assert.deepEqual(rows.map((row) => row.sort_order), rows.map((_, index) => index + 1));
+  for (const row of rows) {
+    assert.ok(row.description.length > 0, `${row.slug} should have a description`);
+    // The storefront shows it in the category header, so no stray markup.
+    assert.doesNotMatch(row.description, /[<>]/);
+  }
+  // Re-running the file renames/renumbers in place instead of failing on the
+  // unique slug (the two categories that survived keep their rows, and the
+  // products that point at them, through the rename).
+  assert.match(seed, /on conflict \(slug\) do update\s+set name = excluded\.name,/);
+});
+
+test('retired categories are moved off before they are deleted', () => {
+  const seed = read('supabase/seed.sql');
+  const remapAt = seed.indexOf('update public.products p');
+  const deleteAt = seed.indexOf('delete from public.categories');
+  assert.ok(remapAt > 0, 'seed.sql should remap products off the retired categories');
+  assert.ok(deleteAt > remapAt, 'products must move before their category is deleted');
+
+  // Every retired slug either has a replacement or is deliberately dropped.
+  assert.match(seed, /\('sheet-sets',\s*'bedsheets'\)/);
+  assert.match(seed, /\('duvets-covers',\s*'duvet-sets'\)/);
+  assert.match(seed, /\('pillowcases',\s*'pillows'\)/);
+  assert.match(seed, /\('throws-blankets',\s*'blankets'\)/);
+  assert.match(
+    seed,
+    /delete from public\.categories\s+where slug in \('sheet-sets', 'duvets-covers', 'pillowcases', 'throws-blankets', 'interior-decor'\)/
+  );
+
+  // The delete is an explicit list, so a category the admin adds later is never
+  // swept up by a re-run of the seed.
+  const deleteStatement = seed.slice(deleteAt, seed.indexOf(';', deleteAt));
+  for (const [, slug] of SEED_CATEGORIES) {
+    assert.ok(!deleteStatement.includes(`'${slug}'`), `${slug} must not be deleted by the seed`);
+  }
+  // A retired slug that survives in the upsert would be resurrected on every run.
+  // (Slice to the end of the insert statement: the comment above the remap names
+  // the retired slugs on purpose.)
+  const insertStart = seed.indexOf('insert into public.categories');
+  const upsertBlock = seed.slice(insertStart, seed.indexOf(';', insertStart));
+  for (const slug of RETIRED_CATEGORIES) {
+    assert.ok(!upsertBlock.includes(`'${slug}'`), `${slug} should no longer be seeded`);
+  }
+});
+
+test('the size guide follows the category rename', () => {
+  const seed = read('supabase/seed.sql');
+  assert.match(
+    seed,
+    /update public\.size_guide set product_category = 'Bedsheets'\s+where product_category = 'Sheet Sets'/
+  );
+  assert.match(
+    seed,
+    /update public\.size_guide set product_category = 'Duvet Sets'\s+where product_category = 'Duvets & Covers'/
+  );
+  // The rows the seed inserts use the new names, so a fresh database never
+  // creates a "Sheet Sets" group.
+  assert.doesNotMatch(seed, /\('Sheet Sets'/);
+  assert.doesNotMatch(seed, /\('Duvets & Covers'/);
+  assert.match(seed, /\('Bedsheets', 'Queen'/);
+  assert.match(seed, /\('Duvet Sets', 'Queen'/);
+});
+
+test('admins can add a category from the product form', () => {
+  // The storefront reads GET /api/categories; the write is admin-only and lives
+  // under the /api/admin prefix like every other admin mutation.
+  assert.match(
+    serverSource,
+    /app\.post\('\/api\/admin\/categories', requireAdmin, async \(req, res\) => \{/
+  );
+  assert.match(catalogModule, /async function createCategory\(/);
+  assert.match(catalogModule, /\n  createCategory,/);
+
+  // A category is created by name; the slug the /category/<slug> page needs is
+  // derived server-side, and the row goes to the end of the display order.
+  assert.match(catalogModule, /function slugifyCategory\(name\)/);
+  assert.match(catalogModule, /coalesce\(max\(sort_order\), 0\) \+ 1/);
+  // A duplicate name (or a name that would land on an existing slug) is a 409,
+  // not a 500 leaking the unique constraint.
+  assert.match(
+    catalogModule,
+    /code === '23505'\)[\s\S]{0,500}throw db\.appError\(409,[\s\S]{0,120}'CATEGORY_EXISTS'\)/
+  );
+
+  // The admin product form offers the new-category input next to the dropdown.
+  const adminProducts = read('frontend/src/pages/admin/products.tsx');
+  assert.match(adminProducts, /'\/api\/admin\/categories'/);
+  assert.match(adminProducts, /NEW_CATEGORY_OPTION/);
+});
+
+test('storefront category tiles name only categories that exist', () => {
+  // The homepage maps slug -> photo and falls back to a generic bedroom shot, so
+  // the map may be shorter than the list but must never point at a category the
+  // shop no longer has.
+  const home = read('frontend/src/pages/index.tsx');
+  const mapStart = home.indexOf('const CATEGORY_IMAGES');
+  const map = home.slice(mapStart, home.indexOf('CATEGORY_IMAGE_FALLBACK', mapStart));
+  for (const slug of RETIRED_CATEGORIES) {
+    assert.ok(!map.includes(`'${slug}'`), `the ${slug} tile photo should be gone`);
+  }
+  const mapped = [...map.matchAll(/^\s+'?([a-z-]+)'?:/gm)].map((match) => match[1]);
+  assert.ok(mapped.length > 0, 'the tile photo map should not be empty');
+  for (const slug of mapped) {
+    assert.ok(
+      SEED_CATEGORIES.some(([, seeded]) => seeded === slug),
+      `${slug} is not one of the shop categories`
+    );
+  }
+});
+
+test('the dev sample rows cover every shop category', () => {
+  // supabase/seed-dev-products.sql is what makes a fresh install look like a
+  // real shop: the homepage tiles, the /products filter pills and each
+  // /category/<slug> page all render an empty state unless the category has at
+  // least one product. So the sample rows must reach all twelve categories, and
+  // every row must carry a photo and a DEV- sku (that prefix is what the
+  // documented clean-up `delete from public.products where sku like 'DEV-%'`
+  // matches, so a row without it would be left behind).
+  const devSeed = read('supabase/seed-dev-products.sql');
+  const rows = [
+    ...devSeed.matchAll(
+      /^\s+'([^']+)',\s*\n\s+'([a-z0-9-]+)',\s*\n\s+'([a-z0-9-]+)',\s*\n\s+'(DEV-[^']+)'/gm
+    )
+  ].map((match) => ({ name: match[1], slug: match[2], category: match[3], sku: match[4] }));
+
+  assert.ok(rows.length > 0, 'seed-dev-products.sql should insert sample rows');
+  for (const row of rows) {
+    assert.ok(
+      SEED_CATEGORIES.some(([, slug]) => slug === row.category),
+      `${row.slug} is filed under unknown category ${row.category}`
+    );
+  }
+  const slugs = rows.map((row) => row.slug);
+  assert.equal(new Set(slugs).size, slugs.length, 'sample slugs should be unique');
+  assert.equal(
+    new Set(rows.map((row) => row.sku)).size,
+    rows.length,
+    'sample skus should be unique'
+  );
+
+  for (const [, categorySlug] of SEED_CATEGORIES) {
+    assert.ok(
+      rows.some((row) => row.category === categorySlug),
+      `no sample product for ${categorySlug} - its storefront page would be empty`
+    );
+  }
+
+  // Each row ends with its hero photo, so the product card is never a blank box.
+  const photoRows = [...devSeed.matchAll(/^\s+'(https:\/\/images\.[^']+)',?$/gm)];
+  assert.equal(photoRows.length, rows.length, 'every sample row should end with a hero photo');
+  for (const [, url] of photoRows) assert.match(url, /^https:\/\/images\.(unsplash|pexels)\./);
+
+  // The clean-up command in the header comment is what the admin runs, so the
+  // prefix it relies on has to be the one the rows use.
+  assert.match(devSeed, /delete from public\.products where sku like 'DEV-%'/);
+});

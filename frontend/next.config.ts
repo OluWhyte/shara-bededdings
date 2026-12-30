@@ -54,7 +54,18 @@ const nextConfig = {
         source: '/profile',
         destination: '/account#update-profile',
         permanent: false
-      }
+      },
+      // The category list was reorganised to the bedding taxonomy (see
+      // supabase/seed.sql). Old /category/<slug> links, bookmarks and search
+      // results keep working instead of landing on an empty grid; the products
+      // that used to sit in them were re-filed by the same script.
+      { source: '/category/sheet-sets', destination: '/category/bedsheets', permanent: true },
+      { source: '/category/duvets-covers', destination: '/category/duvet-sets', permanent: true },
+      { source: '/category/pillowcases', destination: '/category/pillows', permanent: true },
+      { source: '/category/throws-blankets', destination: '/category/blankets', permanent: true },
+      // Interior Decor has no replacement in the list: its products are now
+      // uncategorised and still appear in the full catalogue and search.
+      { source: '/category/interior-decor', destination: '/products', permanent: true }
     ];
   },
   // Product photos are plain <img> tags loaded straight from Supabase Storage.

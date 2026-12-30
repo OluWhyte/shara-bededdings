@@ -26,6 +26,26 @@ function homepageErrorMessage(reason: unknown, fallback: string): string {
   return reason instanceof ApiError ? reason.message : fallback;
 }
 
+// One photo per category slug for the "Shop by Category" tiles. Categories are
+// editable in the admin panel, so a slug that is not listed here falls back to a
+// neutral bedroom shot instead of breaking the tile.
+const CATEGORY_IMAGES: Record<string, string> = {
+  bedsheets:           'https://images.unsplash.com/photo-1631049307264-da0ec9d70304?w=400&h=400&fit=crop',
+  'duvet-sets':        'https://images.unsplash.com/photo-1629140727571-9b5c6f6267b4?w=400&h=400&fit=crop',
+  mattresses:          'https://images.unsplash.com/photo-1505693416388-ac5ce068fe85?w=400&h=400&fit=crop',
+  'mattress-toppers':  'https://images.unsplash.com/photo-1540518614846-7eded433c457?w=400&h=400&fit=crop',
+  'mattress-protectors': 'https://images.unsplash.com/photo-1522771739844-6a9f6d5f14af?w=400&h=400&fit=crop',
+  pillows:             'https://images.unsplash.com/photo-1584100936595-c0654b55a2e2?w=400&h=400&fit=crop',
+  towels:              'https://images.unsplash.com/photo-1638232928539-6e91c47ddec5?w=400&h=400&fit=crop',
+  blankets:            'https://images.unsplash.com/photo-1579656381226-5fc0f0100c3b?w=400&h=400&fit=crop',
+  'rugs-mats':         'https://images.unsplash.com/photo-1600166898405-da9535204843?w=400&h=400&fit=crop',
+  curtains:            'https://images.unsplash.com/photo-1509644851169-2acc08aa25b5?w=400&h=400&fit=crop',
+  'window-blinds':     'https://images.unsplash.com/photo-1560448204-e02f11c3d0e2?w=400&h=400&fit=crop',
+  'combos-bundles':    'https://images.unsplash.com/photo-1616594039964-ae9021a400a0?w=400&h=400&fit=crop'
+};
+const CATEGORY_IMAGE_FALLBACK =
+  'https://images.unsplash.com/photo-1615874959474-d609969a20ed?w=400&h=400&fit=crop';
+
 /**
  * The homepage is assembled from several public endpoints. Retry transient
  * network/5xx failures once so a cold API start does not leave the storefront
@@ -414,17 +434,7 @@ export default function HomePage() {
           </div>
           <div className="flex gap-3 overflow-x-auto snap-x snap-mandatory scroll-smooth [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {categories.map((category) => {
-              const CATEGORY_IMAGES: Record<string, string> = {
-                'sheet-sets':       'https://images.unsplash.com/photo-1631049307264-da0ec9d70304?w=400&h=400&fit=crop',
-                'duvets-covers':    'https://images.unsplash.com/photo-1629140727571-9b5c6f6267b4?w=400&h=400&fit=crop',
-                'pillows':          'https://images.unsplash.com/photo-1584100936595-c0654b55a2e2?w=400&h=400&fit=crop',
-                'pillowcases':      'https://images.unsplash.com/photo-1567016432779-094069958ea5?w=400&h=400&fit=crop',
-                'towels':           'https://images.unsplash.com/photo-1638232928539-6e91c47ddec5?w=400&h=400&fit=crop',
-                'throws-blankets':  'https://images.unsplash.com/photo-1558618666-fcd25c85cd64?w=400&h=400&fit=crop',
-                'interior-decor':   'https://images.unsplash.com/photo-1555041469-a586c61ea9bc?w=400&h=400&fit=crop',
-              };
-              const img = CATEGORY_IMAGES[category.slug] ??
-                'https://images.unsplash.com/photo-1522771739844-6a9f6d5f14af?w=400&h=400&fit=crop';
+              const img = CATEGORY_IMAGES[category.slug] ?? CATEGORY_IMAGE_FALLBACK;
               return (
                 <Link
                   key={category.id}

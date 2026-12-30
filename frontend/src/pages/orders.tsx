@@ -16,6 +16,7 @@ import {
   type Order
 } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
+import { lineDetailSummary, lineName, linePhoto } from '@/lib/orderLine';
 
 type TabId = 'ongoing' | 'delivered' | 'cancelled' | 'returned';
 
@@ -385,13 +386,19 @@ export default function OrdersPage() {
 
                 {order.order_items && order.order_items.length > 0 && (
                   <div className="mt-4 space-y-2">
-                    {order.order_items.slice(0, 3).map((item) => (
+                    {order.order_items.slice(0, 3).map((item) => {
+                      // Read from the line's checkout snapshot: the picture,
+                      // name and specs the customer bought, not today's
+                      // product row.
+                      const photo = linePhoto(item);
+                      const details = lineDetailSummary(item);
+                      return (
                       <div key={item.id} className="flex items-center gap-3">
-                        {item.products?.image_url ? (
+                        {photo ? (
                           // eslint-disable-next-line @next/next/no-img-element
                           <img
-                            src={item.products.image_url}
-                            alt={item.products.name}
+                            src={photo}
+                            alt={lineName(item)}
                             className="h-12 w-12 rounded-control object-cover"
                           />
                         ) : (
@@ -399,15 +406,22 @@ export default function OrdersPage() {
                         )}
                         <div className="min-w-0">
                           <p className="truncate text-sm font-medium text-ink">
-                            {item.products?.name ?? 'Product'}
+                            {lineName(item)}
+                            {item.products?.deleted && (
+                              <span className="ml-2 text-xs font-normal text-faint">
+                                no longer sold
+                              </span>
+                            )}
                           </p>
                           <p className="text-xs text-muted">
                             Qty {item.quantity} ·{' '}
                             {formatPrice(toNumber(item.price), order.currency)}
                           </p>
+                          {details && <p className="truncate text-xs text-faint">{details}</p>}
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                     {order.order_items.length > 3 && (
                       <p className="text-xs text-faint">+{order.order_items.length - 3} more item{order.order_items.length - 3 > 1 ? 's' : ''}</p>
                     )}

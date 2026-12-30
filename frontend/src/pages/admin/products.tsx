@@ -97,6 +97,12 @@ type ColorImageOption = {
 const MAX_COLOR_VARIANTS = 8;
 let nextVariantKey = 0;
 
+// The Category dropdown offers the shop's own categories plus this sentinel,
+// which swaps the select for a text input. Adding a category posts it to
+// /api/admin/categories and selects it, so a product never has to be filed under
+// a category that does not describe it.
+const NEW_CATEGORY_OPTION = '__new__';
+
 function newColorVariantDraft(): ProductColorVariantDraft {
   nextVariantKey += 1;
   return { key: `colour-${nextVariantKey}`, name: '', hex: '', imageRef: '' };
@@ -218,6 +224,9 @@ export default function AdminProductsPage() {
   const [saving, setSaving] = useState(false);
   const [homepageSavingId, setHomepageSavingId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [categorySaving, setCategorySaving] = useState(false);
 
   const heroPreview = useFilePreview(imageFile);
   const newGalleryPreviews = useFilePreviews(galleryFiles);
@@ -268,6 +277,8 @@ export default function AdminProductsPage() {
     setImageFile(null);
     setGalleryFiles([]);
     setColorVariants([]);
+    setAddingCategory(false);
+    setNewCategoryName('');
     setShowForm(true);
   }
 
@@ -277,6 +288,8 @@ export default function AdminProductsPage() {
     setImageFile(null);
     setGalleryFiles([]);
     setColorVariants([]);
+    setAddingCategory(false);
+    setNewCategoryName('');
     setShowForm(false);
   }
 
@@ -305,6 +318,36 @@ export default function AdminProductsPage() {
 
   function removeColorVariant(key: string) {
     setColorVariants((current) => current.filter((variant) => variant.key !== key));
+  }
+
+  // Creates the category the admin just typed in and files the product under it.
+  // The API derives the slug that `/category/<slug>` needs from the name.
+  async function addCategory() {
+    const name = newCategoryName.trim();
+    if (!name) return;
+    setCategorySaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const created = await authedFetch<Category>('/api/admin/categories', {
+        method: 'POST',
+        body: JSON.stringify({ name })
+      });
+      setCategories((current) =>
+        [...current, created].sort(
+          (a, b) =>
+            (a.sort_order ?? Number.MAX_SAFE_INTEGER) - (b.sort_order ?? Number.MAX_SAFE_INTEGER)
+        )
+      );
+      updateForm('category_id', created.id);
+      setAddingCategory(false);
+      setNewCategoryName('');
+      setNotice(`Category “${created.name}” added.`);
+    } catch (caught) {
+      setError(describeError(caught, 'Could not add the category.'));
+    } finally {
+      setCategorySaving(false);
+    }
   }
 
   function toggleHomepageSection(section: HomepageSection, checked: boolean) {
@@ -411,7 +454,14 @@ export default function AdminProductsPage() {
   }
 
   async function deleteProduct(product: Product) {
-    if (!window.confirm(`Delete “${product.name}”? This cannot be undone.`)) return;
+    if (
+      !window.confirm(
+        `Delete “${product.name}”? This cannot be undone.\n\n` +
+          'Orders that include it keep the name, photo and price that were bought — only the ' +
+          'catalogue listing, its gallery and its reviews are removed.'
+      )
+    )
+      return;
     setError(null);
     setNotice(null);
     try {
@@ -543,15 +593,57 @@ export default function AdminProductsPage() {
                 placeholder="Egyptian cotton sheet set"
               />
             </label>
-            <label className={fieldLabelClass}>
-              Category
-              <Select value={form.category_id} onChange={(e) => updateForm('category_id', e.target.value)}>
+            <div className={fieldLabelClass}>
+              <span>Category</span>
+              <Select
+                aria-label="Category"
+                value={addingCategory ? NEW_CATEGORY_OPTION : form.category_id}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (value === NEW_CATEGORY_OPTION) {
+                    setNewCategoryName('');
+                    setAddingCategory(true);
+                    return;
+                  }
+                  setAddingCategory(false);
+                  setNewCategoryName('');
+                  updateForm('category_id', value);
+                }}
+              >
                 <option value="">No category</option>
                 {categories.map((category) => (
                   <option key={category.id} value={category.id}>{category.name}</option>
                 ))}
+                <option value={NEW_CATEGORY_OPTION}>+ New category…</option>
               </Select>
-            </label>
+              {addingCategory && (
+                <div className="mt-2 flex items-start gap-2">
+                  <Input
+                    autoFocus
+                    aria-label="New category name"
+                    value={newCategoryName}
+                    onChange={(e) => setNewCategoryName(e.target.value)}
+                    // Enter would otherwise submit the product form.
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void addCategory();
+                      }
+                    }}
+                    placeholder="e.g. Bedside Lamps"
+                  />
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void addCategory()}
+                    disabled={categorySaving || newCategoryName.trim() === ''}
+                  >
+                    {categorySaving ? 'Adding…' : 'Add'}
+                  </Button>
+                </div>
+              )}
+            </div>
             <label className={`${fieldLabelClass} sm:col-span-2`}>
               Short description
               <Input

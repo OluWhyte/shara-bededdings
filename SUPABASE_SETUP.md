@@ -45,7 +45,9 @@ There is deliberately **no `service_role` key anywhere**. See
    - `set_updated_at()` trigger on `profiles`, `products`, `cart_items`, `orders`.
    - 7 indexes backing the API's filters, plus `idx_order_items_order`.
    - The `product-images` storage bucket (public).
-3. `supabase/seed.sql` — 7 categories, 12 size-guide rows, 5 material care rows.
+3. `supabase/seed.sql` — 12 categories, 12 size-guide rows, 5 material care rows.
+   Re-run it after a taxonomy change: it upserts the categories, re-files the
+   products that sat in a retired one and only then deletes the retired rows.
 4. `supabase/policies.sql` — **RLS on all 12 tables + `storage.objects`**, plus
    the `public.is_admin()` helper and a `reviews.reviewer_name` column so public
    review reads never touch `profiles`.
@@ -144,6 +146,7 @@ There is deliberately **no `service_role` key anywhere**. See
     `record_payment_checkout`, `mark_order_paid`, `mark_payment_failed`,
     `expire_unpaid_orders`, `restore_stock_on_cancel`) are gone and now live in
     `payment-ops.js` / `orders.js`.
+15. Order line snapshots (applied 2026-12-30): see section 16.
 
 ## 15. Service-owned operations (2026-12-25)
 
@@ -273,6 +276,94 @@ select rolcanlogin from pg_roles where rolname = 'payment_service';           --
 4. Dry-run option: open a transaction, run the three SQL files, run the checks
    above, then `rollback`. That is how this change was verified against
    `shara-bededdings` before committing any of it.
+
+## 16. Order line snapshots (2026-12-30)
+
+Deleting a product must never blank an order. `public.order_items` now keeps
+what the product was when it was bought, the same model Shopify's line items
+use (title, variant, sku, vendor and image are stored on the line "at time of
+order creation"):
+
+- columns `product_name`, `product_slug`, `product_sku`, `product_brand`,
+  `product_size`, `product_color`, `product_image_url`, next to the `price` that
+  was already snapshotted;
+- `orders.createOrder()` fills them from the product row it already locks `for
+  update` at checkout — an order shows what was sold, not today's catalogue.
+  `product_image_url` is resolved like the product page resolves its main photo
+  (`orders.linePhotoUrl`): the swatch photo of the chosen colour
+  (`selected_options.color`), else the hero, else the first `product_images` row
+  (primary first, then `sort_order`), else any colour photo — one URL, because a
+  line renders one thumbnail and the gallery stays with the catalogue. The
+  fallbacks cover a product added with gallery/swatch photos and no hero, since
+  `products.image_url` is optional on create;
+- `orders.attachOrderItems()` falls back to them when `product_id` is null (the
+  product was deleted), returning a product-shaped object with `id: null` and
+  `deleted: true` instead of `null`. Order history, the admin order list and the
+  admin user detail all read through it, so the customer still sees the name,
+  photo and price they paid, labelled "no longer sold";
+- `DELETE /api/admin/products/:id` removes only the Storage objects no order
+  points at. `catalog.deleteProduct()` returns `orderedLines` and
+  `orderPhotoUrls` (the distinct `order_items.product_image_url` values, read
+  before `on delete set null` clears the reference); the route subtracts those
+  from the product's files, so the photo a line shows survives while the hero and
+  unused gallery photos of an ordered product are still cleaned up.
+
+`schema.sql` adds the columns with `add column if not exists` and backfills
+existing lines from the product row while it still exists (it only touches rows
+whose `product_name` is null, so re-running is a no-op). Re-run `schema.sql` to
+apply. No RLS change was needed: the columns live on `order_items`, whose
+policies are unchanged. The snapshot is deliberately *not* refreshed when a
+product is renamed — history keeps the values as sold.
+
+### 16.1 The full detail snapshot (`order_items.product_snapshot`, 2026-12-30)
+
+Those columns only covered the handful of fields a line needs to be *named*.
+An admin can fill in far more on a product — specs, description, care, colour
+swatches, a category — so the line also keeps the whole public product page,
+frozen at checkout, in one `jsonb` column:
+
+- `product_snapshot jsonb` on `order_items`, built by
+  `orders.lineProductSnapshot(product, imageUrl)`: `name`, `slug`, `sku`,
+  `brand`, `category`, `short_description`, `description`, `material`, `size`,
+  `color`, `pattern`, `care_instructions`, `image_url`, `thread_count`, `price`,
+  `compare_at_price`, `currency` and `color_variants` (`[{ name, hex, image_url }]`,
+  duplicates and nameless swatches dropped, mirroring the storefront's
+  `normalizeColorVariants`).
+- **Only what was filled in is stored.** Every field the admin left blank is
+  absent from the object rather than `null`, so a snapshot of a product with a
+  name and a photo is just those two keys. Nothing the storefront hides is
+  included: no `stock_quantity`, no `is_active` / `is_featured` /
+  `show_on_homepage`, no `low_stock_threshold`, no reviews. `price` here is the
+  catalogue price the customer was shown; the amount charged is still
+  `order_items.price`.
+- `createOrder()` already locks the product row; it now joins `categories` for
+  the category name the product page displays (`for update of p`, so the lock is
+  still on the product alone) and writes the snapshot in the same insert. The
+  insert adds the column only once it exists (`orders.lineSnapshotColumnReady()`
+  probes `information_schema.columns` once per process and logs a warning naming
+  this file if it is missing), so checkout keeps working in the gap between
+  deploying the code and applying the schema, and starts recording snapshots on
+  the next restart after `schema.sql` is run.
+- `attachOrderItems()` returns the column on every item (`oi.*`) and, when the
+  product row is gone, builds the `products` object in JS
+  (`orders.historicProduct`): the line's columns, overridden by
+  `product_snapshot`, then `id: null`, `price` (the charged amount) and
+  `deleted: true`. The read SQL therefore never names the new column, so order
+  history, the admin order list and the admin user detail all keep rendering
+  while the column is still pending.
+- The order pages read the snapshot first (`frontend/src/lib/orderLine.ts`:
+  `lineName`, `linePhoto`, `lineDetails`, `lineDetailSummary`), falling back to
+  the live `products` row only for lines written before the column existed. The
+  admin order list shows the detail list next to the quantity, the customer's
+  order history shows it under the price, and editing or deleting the product
+  later cannot change either.
+
+`schema.sql` adds the column with `add column if not exists` and backfills
+existing lines with the same shape built in SQL (`nullif(btrim(...), '')` for the
+text fields so blanks drop out, `jsonb_strip_nulls` for the nulls, the swatch
+array only when it is a non-empty array). The backfill only touches rows whose
+`product_snapshot` is null and whose `product_id` still resolves, so re-running
+is a no-op and lines for already-deleted products simply keep their columns.
 
 ## Security model
 
@@ -483,8 +574,8 @@ skip the API entirely to confirm RLS holds on its own.
 
 | Check | Result |
 |---|---|
-| `GET /api/categories` | 7 rows |
-| `GET /api/size-guide?category=Sheet Sets` | 5 rows |
+| `GET /api/categories` | 12 rows |
+| `GET /api/size-guide?category=Bedsheets` | 5 rows |
 | `GET /api/material-info?material=Linen` | 1 row |
 | `GET /api/products` with no token | active products only |
 | Inactive product via anon | hidden |

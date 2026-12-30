@@ -1924,6 +1924,27 @@ app.put('/api/admin/landing-content', requireAdmin, LANDING_UPLOAD, async (req, 
 // let a customer write, which is the point.
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Categories (admin write)
+// ---------------------------------------------------------------------------
+// The admin product form lists the shop's categories and, when none of them fit
+// a new product, lets the admin type a new one. Products reference categories by
+// id, so the row created here is immediately usable by the product being saved.
+// Shopify draws the same line: its Category picker is a fixed standard taxonomy
+// you cannot extend, while the shop-owned fields (Product type, Tags) are free
+// text you can add to as you go. This shop's categories are its own, so the
+// picker itself is extensible. The slug (the /category/<slug> URL) is derived
+// from the name in catalog.createCategory.
+app.post('/api/admin/categories', requireAdmin, async (req, res) => {
+  try {
+    const { name, slug, description } = req.body || {};
+    const created = await catalog.createCategory({ name, slug, description });
+    res.status(201).json(created);
+  } catch (error) {
+    fail(res, error);
+  }
+});
+
 const PRODUCT_FIELDS = [
   'name', 'slug', 'category_id', 'brand', 'sku', 'description',
   'short_description', 'material', 'thread_count', 'size', 'color',
@@ -2428,10 +2449,12 @@ app.put('/api/admin/products/:id', requireAdmin, PRODUCT_UPLOAD, async (req, res
 });
 
 // Delete a product. product_images, cart_items and reviews cascade; order_items
-// keep their row with product_id set to null (see schema.sql), so deleting a
-// product that has been ordered succeeds. The row delete and its child rows are
-// one transaction (catalog.deleteProduct); the Storage files are cleaned up
-// afterwards, best effort.
+// keep their row with product_id set to null (see schema.sql) and still show
+// the name, photo and price the customer bought, because every line snapshots
+// the product at checkout (orders.js). The row delete and its child rows are one
+// transaction (catalog.deleteProduct); the Storage files are cleaned up
+// afterwards, best effort - except the photo an order line snapped up, which
+// that line still renders.
 app.delete('/api/admin/products/:id', requireAdmin, async (req, res) => {
   try {
     if (!isUuid(req.params.id)) {
@@ -2441,10 +2464,14 @@ app.delete('/api/admin/products/:id', requireAdmin, async (req, res) => {
     const removed = await catalog.deleteProduct(req.params.id);
     if (!removed) return res.status(404).json({ error: 'Product not found' });
 
-    // Best effort: remove the files too. The rows are gone either way.
-    const urls = new Set(
-      [...removed.imageUrls, removed.product.image_url].filter(Boolean)
-    );
+    // Best effort: remove the files too. The rows are gone either way. A photo
+    // an order line snapshotted at checkout is kept - the line renders that URL
+    // and would show a broken image if the object disappeared - while the rest
+    // of the product's photos (the gallery and colour swatches no order refers
+    // to) are removed, so no file is left in the bucket that nothing points at.
+    const keep = new Set(removed.orderPhotoUrls);
+    const urls = new Set([...removed.imageUrls, removed.product.image_url].filter(Boolean));
+    for (const url of keep) urls.delete(url);
     await removeUploadedObjects(req.storage, [...urls]);
 
     res.json({ success: true, id: removed.product.id });
@@ -2453,7 +2480,9 @@ app.delete('/api/admin/products/:id', requireAdmin, async (req, res) => {
   }
 });
 
-// Remove one gallery photo from a product and its Storage object.
+// Remove one gallery photo from a product and its Storage object - unless an
+// order line snapshotted that exact photo URL at checkout, in which case the
+// file stays so the customer's order keeps its picture.
 app.delete('/api/admin/products/:id/images/:imageId', requireAdmin, async (req, res) => {
   try {
     if (!isUuid(req.params.id) || !isUuid(req.params.imageId)) {
@@ -2463,7 +2492,9 @@ app.delete('/api/admin/products/:id/images/:imageId', requireAdmin, async (req, 
     const removed = await catalog.deleteProductImage(req.params.id, req.params.imageId);
     if (!removed) return res.status(404).json({ error: 'Image not found' });
 
-    await removeUploadedObjects(req.storage, [removed.url]);
+    // The row is gone either way; the file is only removed when no order line
+    // points at it (see the product delete route above for the same rule).
+    if (removed.orderedLines === 0) await removeUploadedObjects(req.storage, [removed.url]);
 
     res.json({ success: true, id: removed.id });
   } catch (error) {

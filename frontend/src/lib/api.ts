@@ -177,6 +177,33 @@ export type CartItem = {
   products: Product | null;
 };
 
+/**
+ * The public product page as it was when the order was placed. Built by
+ * orders.lineProductSnapshot() at checkout: only the details the admin had
+ * actually filled in are present, so an empty field is simply absent.
+ */
+export type OrderLineSnapshot = {
+  name?: string;
+  slug?: string;
+  sku?: string;
+  brand?: string;
+  category?: string;
+  short_description?: string;
+  description?: string;
+  material?: string;
+  size?: string;
+  color?: string;
+  pattern?: string;
+  care_instructions?: string;
+  /** The photo the customer was shown: swatch photo, hero or first gallery. */
+  image_url?: string;
+  thread_count?: number;
+  price?: number;
+  compare_at_price?: number;
+  currency?: string;
+  color_variants?: { name: string; hex?: string; image_url?: string }[];
+};
+
 export type OrderItem = {
   id: string;
   order_id: string;
@@ -184,7 +211,32 @@ export type OrderItem = {
   quantity: number;
   price: number | string;
   selected_options: Record<string, unknown> | null;
-  products?: { id: string; name: string; slug: string; image_url?: string | null } | null;
+  /**
+   * The product page the customer was looking at, snapshotted onto the line.
+   * Order views read this first so a later rename, reprice or spec edit (or
+   * deleting the product outright) never rewrites an order. Lines created
+   * before the column existed have it null; the pages then fall back to
+   * `products`.
+   */
+  product_snapshot?: OrderLineSnapshot | null;
+  /**
+   * The product as it was when the order was placed, snapshotted on the line
+   * (so a later rename, reprice or deletion does not rewrite history). When the
+   * product row is gone the API builds this object from the snapshot and sets
+   * `deleted: true`; `id` is null in that case.
+   */
+  products?: {
+    id: string | null;
+    name: string;
+    slug: string | null;
+    image_url?: string | null;
+    sku?: string | null;
+    brand?: string | null;
+    size?: string | null;
+    color?: string | null;
+    price?: number | string | null;
+    deleted?: boolean;
+  } | null;
 };
 
 /** Quote returned by GET /api/cart/totals and used by create_order. */

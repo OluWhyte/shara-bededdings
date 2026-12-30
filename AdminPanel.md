@@ -23,6 +23,8 @@ The admin functionality has two layers:
   - **`/admin/products`** — product create / edit / delete. The form shows only
     what a product card and the homepage need (name, category, short
     description, price, old price, stock, main photo, active/show-on-homepage).
+    **Category** ends with **+ New category…**, which swaps the dropdown for a
+    text input and creates the category (see [Categories](#categories)).
     Size, colour, material, thread count, pattern, care instructions, full
     description, slug, brand, SKU, gallery photos, available colour swatches
     tagged to product photos and the **Homepage placement** checkboxes (Best of
@@ -106,6 +108,44 @@ See [SUPABASE_SETUP.md](./SUPABASE_SETUP.md#creating-an-admin) for how to grant
 the admin role. The API never uses a service-role key, so there is nothing to
 leak.
 
+## Categories
+
+Unlike Shopify — whose **Category** picker is a fixed standard taxonomy you
+cannot extend, with the shop's own labels kept in the free-text **Product type**
+and **Tags** fields — this shop's categories *are* its own list. They are seeded
+by `supabase/seed.sql` (Bedsheets, Duvet Sets, Mattresses, Mattress Toppers,
+Mattress Protectors, Pillows, Towels, Blankets, Rugs & Mats, Curtains, Window
+Blinds, Combos & Bundles) and the admin product form can add to them, so a new
+product is never forced into a category that does not describe it.
+
+### `GET /api/categories`
+
+Public. Every category in display order (`sort_order`), each with `id`, `name`,
+`slug`, `description`. The storefront reads it for the homepage tiles, the
+category navigation on `/products` and `/category/[slug]`, and the admin product
+form for its dropdown.
+
+### `POST /api/admin/categories`
+
+Creates a category. `{ "name": "Bedside Lamps" }` → `201` with the new row. The
+slug that `/category/<slug>` needs is derived from the name server-side, and the
+row is appended to the display order.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `name` | string | yes | trimmed and whitespace-collapsed; max 60 characters |
+| `slug` | string | no | derived from `name`; only API callers normally send it |
+| `description` | string | no | shown under the category title |
+
+A name that already exists, or one that would land on an existing slug
+(`Rugs & Mats!` next to `Rugs & Mats`), answers `409` with
+`code: "CATEGORY_EXISTS"`. A name with no letters or digits answers `400`.
+
+In the product form, **Category** lists the categories and ends with
+**+ New category…**. Choosing it swaps the dropdown for a text input: type the
+name and press **Add** (or Enter) and the category is created and selected for
+the product being saved.
+
 ## Products
 
 ### `GET /api/admin/products`
@@ -125,7 +165,7 @@ bucket with the admin's own JWT and are recorded in `product_images`.
 |---|---|---|---|
 | `name` | string | yes | |
 | `slug` | string | yes | unique; also used in the image path |
-| `category_id` | uuid | no | from `GET /api/categories`; empty clears it |
+| `category_id` | uuid | no | from `GET /api/categories`; empty clears it. The form can create a new category inline (`+ New category…` → `POST /api/admin/categories`) and then sends its id |
 | `brand` | string | yes | |
 | `sku` | string | no | unique when present |
 | `description` | string | no | |
@@ -223,13 +263,45 @@ product detail page show the swatches; clicking one swaps the displayed photo.
 
 Returns `{ "success": true, "id": "..." }`. Cascades to `product_images`,
 `cart_items` and `reviews`; `order_items` keep their row with `product_id` set
-to null (the column is nullable for exactly this reason). Storage files for the
-product are removed best-effort.
+to null (the column is nullable for exactly this reason).
+
+Order history is not touched. Every line snapshots the product at checkout
+(`product_name`, `product_slug`, `product_sku`, `product_brand`,
+`product_size`, `product_color`, `product_image_url`, alongside the `price` it
+was charged, plus the full public detail block in `product_snapshot` — see
+"Order line snapshots" below), so a deleted product still renders in the
+customer's history, the admin order list and the admin user detail. Those items
+come back with `products.deleted: true` and `products.id: null`, and the UI
+labels them "no longer sold". Only the catalogue listing, its gallery and its
+reviews are removed.
+
+The photo on the line is the one the customer was shown, picked the same way the
+product page picks it: the swatch photo of the colour they chose
+(`selected_options.color`), otherwise the hero (`products.image_url`),
+otherwise the first gallery photo, otherwise any colour photo. **Only that one
+URL is snapshotted** — a line renders a single thumbnail, while the rest of the
+gallery is catalogue merchandising. The fallbacks matter because `image_url` is
+optional on create, so a product added with only gallery or colour photos still
+has a picture to carry into the order.
+
+Storage files are removed best-effort (the rows are gone either way), keeping
+only the file an order line points at: `catalog.deleteProduct()` returns
+`orderedLines` and `orderPhotoUrls` (the distinct `order_items.product_image_url`
+values, read before `on delete set null` clears the reference), and the route
+removes every other file the product uploaded. An ordered product therefore
+still gets its hero and unused gallery photos cleaned up, and the single file its
+order shows survives.
 
 ### `DELETE /api/admin/products/:id/images/:imageId`
 
 Removes one `product_images` row and its Storage object. Returns
 `{ "success": true, "id": "..." }`, `404` if it does not belong to that product.
+The row is always removed, but the file is kept when an order line snapshotted
+that exact photo URL at checkout (`catalog.deleteProductImage()` returns
+`orderedLines`, counted on the URL after the delete) — the same rule as the
+product delete above, so editing a gallery can never break a customer's order
+thumbnail. The admin form only offers photos that are neither the primary row
+nor the hero, so this is a direct-API-only path.
 
 ## Orders
 
@@ -243,6 +315,37 @@ flattened delivery fields (`customer_name`, `delivery_line1`, `delivery_line2`,
 `delivery_phone`) selected from `delivery_address` by `ORDER_ADDRESS_COLUMNS` in
 `orders.js` — the same fragment the customer history and the write routes use,
 so the panel never reads the jsonb itself. Optional `?status=` and `?limit=`.
+
+### Order line snapshots
+
+Every line is a self-contained record of what the customer bought, in two
+layers, both written by `orders.createOrder()` at checkout:
+
+- the **columns** the line needs to be named and priced — `product_name`,
+  `product_slug`, `product_sku`, `product_brand`, `product_size`,
+  `product_color`, `product_image_url`, `price` (the amount charged) and
+  `selected_options` (the colour picked);
+- **`product_snapshot`** — the whole public product page as it was, because the
+  admin can fill in far more than those columns: `name`, `slug`, `sku`, `brand`,
+  `category`, `short_description`, `description`, `material`, `size`, `color`,
+  `pattern`, `care_instructions`, `image_url`, `thread_count`, `price`,
+  `compare_at_price`, `currency` and the colour swatches
+  (`color_variants: [{ name, hex, image_url }]`).
+
+Only details the admin actually filled in are stored: a blank field is left out
+of the object rather than written as `null`, so a product with a name and one
+photo snapshots just those two. Nothing the storefront does not show is
+included — no stock counters, no `is_active` / `is_featured` /
+`show_on_homepage`, no reviews. `product_snapshot.price` is the catalogue price
+the customer saw; the money the order is worth is still `order_items.price`.
+
+The panel reads the snapshot, not the live product: `GET /api/admin/orders`
+returns `product_snapshot` on every item, and the order list renders the name,
+thumbnail and detail list (colour chosen first, then size, material, thread
+count, pattern, SKU, category) from it — so renaming a product, changing its
+specs, deleting a gallery photo or deleting the product outright never rewrites
+an old order. Lines written before the column existed fall back to the joined
+`products` row (see `frontend/src/lib/orderLine.ts`).
 
 ### `PUT /api/admin/orders/:id/status`
 
@@ -425,3 +528,8 @@ with a safe message:
 2. No bulk import / CSV upload.
 3. Account deletion and password resets are not exposed in the panel — use the
    Supabase dashboard or `scripts/promote-admin.sh` for those.
+4. Categories can be created from the product form but not renamed, reordered or
+   deleted there yet: the list order is the `sort_order` column in
+   `supabase/seed.sql`, and `categories_admin_update` / `categories_admin_delete`
+   in `supabase/policies.sql` already allow an admin to change or remove a row
+   (deleting a category leaves its products in place, uncategorised).

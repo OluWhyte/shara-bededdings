@@ -7,6 +7,7 @@ import EmptyState from '@/components/ui/EmptyState';
 import { formatPrice, latestPaymentReference, toNumber, type Order } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { describeError, type FriendlyError } from '@/lib/errors';
+import { lineDetailSummary, lineName, linePhoto } from '@/lib/orderLine';
 import { orderStatusTone, paymentStatusTone } from '@/lib/status';
 
 type TabStatus = 'all' | 'pending' | 'processing' | 'shipped' | 'delivered' | 'cancelled';
@@ -337,16 +338,34 @@ export default function AdminOrdersPage() {
                     <span className="text-center">Status</span>
                   </div>
                   <ul className="divide-y divide-line">
-                    {items.map((item) => (
+                    {items.map((item) => {
+                      // The line is read from its checkout snapshot, so the
+                      // panel keeps showing what the customer bought even if
+                      // the product was edited or deleted since.
+                      const photo = linePhoto(item);
+                      const name = lineName(item, 'Product no longer available');
+                      // Details from the snapshot (chosen colour first), then
+                      // any other option the customer picked that the product
+                      // page does not list.
+                      const details = [
+                        lineDetailSummary(item),
+                        ...Object.entries(item.selected_options ?? {})
+                          .filter(([key]) => !['color', 'colour'].includes(key.toLowerCase()))
+                          .map(([key, value]) => `${key}: ${value}`)
+                      ]
+                        .filter(Boolean)
+                        .join(' · ');
+
+                      return (
                       <li key={item.id} className="grid grid-cols-[1fr_auto] items-center gap-3 px-4 py-3 md:grid-cols-[1fr_120px_140px_110px] md:gap-0 md:px-5">
                         {/* Product: image + name/qty */}
                         <div className="flex min-w-0 items-center gap-3">
                           <div className="h-12 w-12 shrink-0 overflow-hidden rounded-control bg-canvas sm:h-14 sm:w-14">
-                            {item.products?.image_url ? (
+                            {photo ? (
                               // eslint-disable-next-line @next/next/no-img-element
                               <img
-                                src={item.products.image_url}
-                                alt={item.products.name ?? ''}
+                                src={photo}
+                                alt={name}
                                 className="h-full w-full object-cover"
                               />
                             ) : (
@@ -359,17 +378,16 @@ export default function AdminOrdersPage() {
                           </div>
                           <div className="min-w-0">
                             <p className="break-words text-sm font-medium text-ink">
-                              {item.products?.name ?? 'Product no longer available'}
+                              {name}
+                              {item.products?.deleted && (
+                                <span className="ml-2 text-xs font-normal text-faint">
+                                  no longer sold
+                                </span>
+                              )}
                             </p>
                             <p className="mt-0.5 text-xs text-muted">
                               Qty {item.quantity}
-                              {item.selected_options && Object.keys(item.selected_options).length > 0 && (
-                                <span className="ml-2">
-                                  {Object.entries(item.selected_options)
-                                    .map(([k, v]) => `${k}: ${v}`)
-                                    .join(' · ')}
-                                </span>
-                              )}
+                              {details && <span className="ml-2">{details}</span>}
                             </p>
                           </div>
                         </div>
@@ -399,7 +417,8 @@ export default function AdminOrdersPage() {
                           <Badge tone={orderStatusTone(order.status)}>{STATUS_LABEL[order.status]}</Badge>
                         </div>
                       </li>
-                    ))}
+                      );
+                    })}
                   </ul>
                 </div>
               )}

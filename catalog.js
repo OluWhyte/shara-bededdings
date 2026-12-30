@@ -46,6 +46,67 @@ async function listCategories() {
   return db.query('select * from public.categories order by sort_order');
 }
 
+// ---------------------------------------------------------------------------
+// Category writes (admin)
+// ---------------------------------------------------------------------------
+// The shop owns its category list, so the admin product form offers the
+// existing categories and lets a new one be typed in rather than forcing a
+// product into a category that does not fit. The slug (the /category/<slug>
+// URL) is derived from the name the same way a product slug is, and the row
+// lands at the end of the storefront's sort order.
+const CATEGORY_NAME_MAX = 60;
+
+function slugifyCategory(name) {
+  return String(name)
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+async function createCategory({ name, slug, description } = {}) {
+  const cleanName = String(name ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleanName) throw db.appError(400, 'name is required');
+  if (cleanName.length > CATEGORY_NAME_MAX) {
+    throw db.appError(400, `name must be ${CATEGORY_NAME_MAX} characters or fewer`);
+  }
+
+  const cleanSlug = slugifyCategory(String(slug ?? '').trim() || cleanName);
+  if (!cleanSlug) {
+    throw db.appError(400, 'name must contain at least one letter or number');
+  }
+
+  const cleanDescription = String(description ?? '').trim() || null;
+
+  try {
+    const rows = await db.query(
+      `insert into public.categories (name, slug, description, sort_order)
+       values ($1, $2, $3, (select coalesce(max(sort_order), 0) + 1 from public.categories))
+       returning *`,
+      [cleanName, cleanSlug, cleanDescription]
+    );
+    return rows[0];
+  } catch (error) {
+    // slug is unique, so this is a second attempt at the same name - or at a name
+    // that would land on the same /category/<slug> URL ("Rugs & Mats!" next to
+    // "Rugs & Mats"). Say which one instead of leaking the constraint name.
+    if (error && error.code === '23505') {
+      const existing = await db.query('select name from public.categories where slug = $1', [
+        cleanSlug
+      ]);
+      const takenBy = existing[0] && existing[0].name;
+      const message =
+        takenBy && takenBy.toLowerCase() !== cleanName.toLowerCase()
+          ? `Too close to the existing category “${takenBy}” - both would be /category/${cleanSlug}`
+          : `A category named “${cleanName}” already exists`;
+      throw db.appError(409, message, 'CATEGORY_EXISTS');
+    }
+    throw error;
+  }
+}
+
 // Every product (active or not) for the catalogue page. Filtering, faceting and
 // paging happen in queryProductCatalogue() on the returned rows.
 async function listProductsForCatalogue() {
@@ -295,26 +356,62 @@ async function updateProduct(productId, { payload = {}, sections, primaryUrl, ga
 // Deletes the product (images, cart rows and reviews cascade; order lines keep
 // their row with product_id null) and returns the storage URLs the caller may
 // clean up afterwards.
+//
+// `orderedLines` is how many order lines pointed at the product, and
+// `orderPhotoUrls` is the distinct photo URL each of those lines snapshotted at
+// checkout (order_items.product_image_url). Those files must outlive the row:
+// the order page renders the URL straight from the line, so removing the object
+// would leave a broken image in a customer's history. The callers may delete
+// every other file the product uploaded - the rest of the gallery, colour
+// swatches nothing ordered - because no row points at them any more. Both have
+// to be read before the delete: `on delete set null` clears product_id.
 async function deleteProduct(productId) {
   return db.withTransaction(async (client) => {
     const { rows: images } = await client.query(
       'select url from public.product_images where product_id = $1',
       [productId]
     );
+    const { rows: ordered } = await client.query(
+      `select count(*)::int as lines,
+              coalesce(
+                array_agg(distinct product_image_url)
+                  filter (where product_image_url is not null),
+                '{}'
+              ) as photos
+         from public.order_items where product_id = $1`,
+      [productId]
+    );
     const { rows } = await client.query('delete from public.products where id = $1 returning *', [
       productId
     ]);
     if (!rows[0]) return null;
-    return { product: rows[0], imageUrls: images.map((image) => image.url) };
+    return {
+      product: rows[0],
+      imageUrls: images.map((image) => image.url),
+      orderedLines: ordered[0].lines,
+      orderPhotoUrls: ordered[0].photos
+    };
   });
 }
 
+// Removes one gallery row. `orderedLines` is how many order lines snapshotted
+// that exact photo URL at checkout: the caller must keep the Storage object
+// when it is greater than zero, because those lines render the URL. The URL is
+// what a line stores, so the count matches on the url, not the product.
 async function deleteProductImage(productId, imageId) {
-  const rows = await db.query(
-    'delete from public.product_images where id = $1 and product_id = $2 returning *',
-    [imageId, productId]
-  );
-  return rows[0] || null;
+  return db.withTransaction(async (client) => {
+    const { rows } = await client.query(
+      'delete from public.product_images where id = $1 and product_id = $2 returning *',
+      [imageId, productId]
+    );
+    const image = rows[0];
+    if (!image) return null;
+    const { rows: ordered } = await client.query(
+      'select count(*)::int as lines from public.order_items where product_image_url = $1',
+      [image.url]
+    );
+    return { ...image, orderedLines: ordered[0].lines };
+  });
 }
 
 // The few product columns the admin update route needs before uploading files.
@@ -334,6 +431,7 @@ async function listProductImages(productId) {
 module.exports = {
   ilikePattern,
   listCategories,
+  createCategory,
   listProductsForCatalogue,
   listProductsForAdmin,
   getProductBySlug,

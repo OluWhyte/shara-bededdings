@@ -149,6 +149,27 @@ create table if not exists public.order_items (
   -- Nullable on purpose: order lines are a historical record, so deleting a
   -- product keeps the line and clears this reference (on delete set null).
   product_id uuid references public.products(id) on delete set null,
+  -- What the product was when it was bought. The line is self-contained, like
+  -- Shopify's line items: title, variant, sku, vendor and image are stored on
+  -- the line "at time of order creation", so a product that is renamed, repriced
+  -- or deleted later still renders correctly in order history and invoices.
+  -- orders.createOrder() fills these in; attachOrderItems() falls back to them
+  -- when product_id is null.
+  product_name text,
+  product_slug text,
+  product_sku text,
+  product_brand text,
+  product_size text,
+  product_color text,
+  product_image_url text,
+  -- The public product page frozen at checkout: name, category, specs (size,
+  -- colour, material, thread count, pattern), description, care instructions,
+  -- price the customer was shown, colour swatches and the photo the line
+  -- renders. Only details that were filled in are stored - anything the admin
+  -- left blank is absent rather than null. orders.lineProductSnapshot() builds
+  -- it; the order pages read it, so editing or deleting the product later never
+  -- rewrites an old order.
+  product_snapshot jsonb,
   quantity int not null,
   price decimal(10, 2) not null,
   selected_options jsonb default '{}',
@@ -512,6 +533,67 @@ on conflict (id) do update set public = excluded.public;
 -- which requires the column to be nullable. Older databases created it NOT NULL,
 -- which made deleting any ordered product fail with a not-null violation.
 alter table public.order_items alter column product_id drop not null;
+
+-- Databases created before the order line snapshots existed get the columns
+-- here (create table if not exists does not add them), then the backfill fills
+-- the snapshot from the product row while that row still exists. The predicate
+-- is product_name because products.name is NOT NULL, so every line that can be
+-- backfilled is, and re-running this file does no work the second time.
+alter table public.order_items add column if not exists product_name text;
+alter table public.order_items add column if not exists product_slug text;
+alter table public.order_items add column if not exists product_sku text;
+alter table public.order_items add column if not exists product_brand text;
+alter table public.order_items add column if not exists product_size text;
+alter table public.order_items add column if not exists product_color text;
+alter table public.order_items add column if not exists product_image_url text;
+alter table public.order_items add column if not exists product_snapshot jsonb;
+
+update public.order_items oi
+   set product_name = coalesce(oi.product_name, p.name),
+       product_slug = coalesce(oi.product_slug, p.slug),
+       product_sku = coalesce(oi.product_sku, p.sku),
+       product_brand = coalesce(oi.product_brand, p.brand),
+       product_size = coalesce(oi.product_size, p.size),
+       product_color = coalesce(oi.product_color, p.color),
+       product_image_url = coalesce(oi.product_image_url, p.image_url)
+  from public.products p
+ where p.id = oi.product_id
+   and oi.product_name is null;
+
+-- Lines written before product_snapshot existed get one built from the product
+-- row, shaped exactly like orders.lineProductSnapshot(): the public product
+-- page, with blank text fields and an empty swatch list left out
+-- (jsonb_strip_nulls removes the nulls; nullif removes empty strings). Lines
+-- whose product has already been deleted stay without a snapshot - their
+-- columns still name, picture and price them.
+update public.order_items oi
+   set product_snapshot = jsonb_strip_nulls(jsonb_build_object(
+         'name', nullif(btrim(p.name), ''),
+         'slug', nullif(btrim(p.slug), ''),
+         'sku', nullif(btrim(p.sku), ''),
+         'brand', nullif(btrim(p.brand), ''),
+         'category', nullif(btrim(c.name), ''),
+         'short_description', nullif(btrim(p.short_description), ''),
+         'description', nullif(btrim(p.description), ''),
+         'material', nullif(btrim(p.material), ''),
+         'size', nullif(btrim(p.size), ''),
+         'color', nullif(btrim(p.color), ''),
+         'pattern', nullif(btrim(p.pattern), ''),
+         'care_instructions', nullif(btrim(p.care_instructions), ''),
+         'image_url', coalesce(oi.product_image_url, p.image_url),
+         'thread_count', p.thread_count,
+         'price', p.price,
+         'compare_at_price', p.compare_at_price,
+         'currency', nullif(btrim(p.currency), ''),
+         'color_variants', case
+           when jsonb_typeof(p.color_variants) = 'array'
+            and p.color_variants <> '[]'::jsonb then p.color_variants
+         end
+       ))
+  from public.products p
+  left join public.categories c on c.id = p.category_id
+ where p.id = oi.product_id
+   and oi.product_snapshot is null;
 
 -- One cart row per product per signed-in user. POST /api/cart merges on this
 -- key; the unique index makes a concurrent double-add impossible to turn into

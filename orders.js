@@ -28,6 +28,160 @@ function toCents(value) {
   return Number.isFinite(amount) ? Math.round(amount * 100) : NaN;
 }
 
+// The single photo an order line keeps. It is the picture the customer was
+// looking at when they bought, picked the way the product page picks it
+// (frontend/src/pages/product/[slug].tsx): the photo tagged to the chosen
+// colour, then the hero, then the first gallery photo, then any colour photo.
+//
+// Only ONE url is snapshotted - the rest of the gallery belongs to the catalogue
+// and no order page ever shows it. The fallbacks matter because the hero
+// (products.image_url) is optional on create: an admin can add a product with
+// gallery photos or colour photos and no hero at all, and the line must still
+// carry a picture when that product is later deleted.
+function linePhotoUrl(product, selectedOptions = {}, galleryUrls = []) {
+  const variants = Array.isArray(product.color_variants) ? product.color_variants : [];
+  const options = isPlainObject(selectedOptions) ? selectedOptions : {};
+  const swatchPhoto = (variant) =>
+    variant && typeof variant === 'object' ? cleanText(variant.image_url) : null;
+
+  const chosen = cleanText(options.color) || cleanText(options.colour);
+  if (chosen) {
+    const match = variants.find((variant) => {
+      const name = cleanText(variant && variant.name);
+      return name && name.toLowerCase() === chosen.toLowerCase();
+    });
+    if (swatchPhoto(match)) return swatchPhoto(match);
+  }
+  if (cleanText(product.image_url)) return product.image_url;
+  if (galleryUrls.length) return galleryUrls[0];
+  return swatchPhoto(variants.find((variant) => swatchPhoto(variant)));
+}
+
+// Same choice, with the gallery read only when the product row has nothing to
+// offer. Runs inside the caller's transaction so it sees the locked product.
+async function resolveLinePhoto(client, product, selectedOptions) {
+  const fromRow = linePhotoUrl(product, selectedOptions);
+  if (fromRow) return fromRow;
+  const { rows } = await client.query(
+    `select url from public.product_images
+      where product_id = $1
+      order by is_primary desc, sort_order asc
+      limit 1`,
+    [product.id]
+  );
+  return linePhotoUrl(product, selectedOptions, rows.map((row) => row.url));
+}
+
+// The colour swatches the product page shows: the name plus its hex, and the
+// swatch photo when one was set. Mirrors normalizeColorVariants() on the
+// storefront (frontend/src/lib/productColors.ts): duplicate names collapse to
+// the first one, and a swatch needs a name to be shown at all.
+function swatchList(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const swatches = [];
+  for (const variant of value) {
+    if (!variant || typeof variant !== 'object') continue;
+    const name = cleanText(variant.name);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const swatch = { name };
+    const hex = cleanText(variant.hex);
+    if (hex) swatch.hex = hex;
+    const photo = cleanText(variant.image_url);
+    if (photo) swatch.image_url = photo;
+    swatches.push(swatch);
+  }
+  return swatches;
+}
+
+// The public product page, frozen onto the order line: every field the
+// storefront shows (frontend/src/pages/product/[slug].tsx) and nothing it
+// hides - no stock counters, no is_active / is_featured / show_on_homepage
+// flags, no reviews. Details the admin left blank are dropped rather than
+// stored as nulls, so a snapshot only ever carries what was actually filled in
+// ("ignore product info not added"). `imageUrl` is the photo the customer was
+// shown, i.e. the one linePhotoUrl() picked.
+function lineProductSnapshot(product, imageUrl) {
+  const snapshot = {};
+  const putText = (key, value) => {
+    const text = cleanText(value);
+    if (text) snapshot[key] = text;
+  };
+  const putNumber = (key, value) => {
+    const amount = Number(value);
+    if (value !== null && value !== undefined && Number.isFinite(amount)) snapshot[key] = amount;
+  };
+
+  putText('name', product.name);
+  putText('slug', product.slug);
+  putText('sku', product.sku);
+  putText('brand', product.brand);
+  putText('category', product.category_name);
+  putText('short_description', product.short_description);
+  putText('description', product.description);
+  putText('material', product.material);
+  putText('size', product.size);
+  putText('color', product.color);
+  putText('pattern', product.pattern);
+  putText('care_instructions', product.care_instructions);
+  putText('image_url', imageUrl);
+  putNumber('thread_count', product.thread_count);
+  putNumber('price', product.price);
+  putNumber('compare_at_price', product.compare_at_price);
+  putText('currency', product.currency);
+
+  const variants = swatchList(product.color_variants);
+  if (variants.length) snapshot.color_variants = variants;
+
+  return snapshot;
+}
+
+// The columns a line always writes. `product_snapshot` joins them once the
+// column exists - see lineSnapshotColumnReady.
+const LINE_COLUMNS = [
+  'product_id',
+  'quantity',
+  'price',
+  'selected_options',
+  'product_name',
+  'product_slug',
+  'product_sku',
+  'product_brand',
+  'product_size',
+  'product_color',
+  'product_image_url'
+];
+
+// The schema lives in one file (supabase/schema.sql) that an operator applies by
+// hand - the API's app_api role cannot run DDL - so code can be live for a while
+// before the column it wants exists. Probing once per process keeps checkout
+// working across that gap: the line is written without its detail snapshot and a
+// warning names the file to run, instead of every order failing. Restarting the
+// API after applying schema.sql is enough; nothing here is cached across boots.
+let lineSnapshotColumn = null;
+
+async function lineSnapshotColumnReady() {
+  if (lineSnapshotColumn !== null) return lineSnapshotColumn;
+  const rows = await db.query(
+    `select 1
+       from information_schema.columns
+      where table_schema = 'public'
+        and table_name = 'order_items'
+        and column_name = 'product_snapshot'`
+  );
+  lineSnapshotColumn = rows.length > 0;
+  if (!lineSnapshotColumn) {
+    console.warn(
+      '[orders] order_items.product_snapshot is missing: run supabase/schema.sql. ' +
+        'Order lines are being written without their product detail snapshot until then.'
+    );
+  }
+  return lineSnapshotColumn;
+}
+
 // `orders.delivery_address` is the checkout snapshot (full_name / first_name /
 // last_name / phone / line1 ... country). Flattened here once so every response
 // that carries an order - the admin list, a customer's own history, the order
@@ -97,10 +251,16 @@ async function createOrder(actor, input = {}) {
 
     for (const item of cleanItems) {
       // Lock the row: two concurrent orders cannot both pass the stock check
-      // and oversell the same product.
-      const { rows } = await client.query('select * from public.products where id = $1 for update', [
-        item.product_id
-      ]);
+      // and oversell the same product. The category name comes along because
+      // the product page shows it and the line snapshots it.
+      const { rows } = await client.query(
+        `select p.*, c.name as category_name
+           from public.products p
+           left join public.categories c on c.id = p.category_id
+          where p.id = $1
+            for update of p`,
+        [item.product_id]
+      );
       const product = rows[0];
       if (!product) throw db.appError(409, `Product ${item.product_id} is unavailable`);
       if (!product.is_active) throw db.appError(409, `${product.name} is no longer available`);
@@ -119,8 +279,24 @@ async function createOrder(actor, input = {}) {
       }
 
       subtotalCents += toCents(product.price) * item.quantity;
+      // The photo the customer was looking at when they bought it (see
+      // linePhotoUrl); it is snapshotted in the detail block too.
+      const lineImage = await resolveLinePhoto(client, product, item.selected_options);
       lines.push({
+        // The line keeps what the product WAS, not just a pointer to it: name,
+        // sku, brand, size, colour and photo are copied here so the order stays
+        // readable after the product is edited or deleted. `product_snapshot`
+        // holds the rest of the public product page (specs, description, care,
+        // swatches, category) with the blanks left out.
         product_id: product.id,
+        product_name: product.name,
+        product_slug: product.slug,
+        product_sku: product.sku,
+        product_brand: product.brand,
+        product_size: product.size,
+        product_color: product.color,
+        product_image_url: lineImage,
+        product_snapshot: lineProductSnapshot(product, lineImage),
         quantity: item.quantity,
         price: product.price,
         selected_options: item.selected_options
@@ -160,11 +336,18 @@ async function createOrder(actor, input = {}) {
     );
     const order = inserted.rows[0];
 
+    // The detail snapshot only goes in when its column exists (see
+    // lineSnapshotColumnReady); every other column is always written, so a line
+    // created in the gap still names, prices and pictures the product.
+    const withSnapshot = await lineSnapshotColumnReady();
     for (const line of lines) {
+      const columns = withSnapshot ? [...LINE_COLUMNS, 'product_snapshot'] : LINE_COLUMNS;
+      const params = [order.id, ...columns.map((column) => line[column])];
+      const placeholders = params.map((_, index) => `$${index + 1}`).join(', ');
       await client.query(
-        `insert into public.order_items (order_id, product_id, quantity, price, selected_options)
-         values ($1, $2, $3, $4, $5)`,
-        [order.id, line.product_id, line.quantity, line.price, line.selected_options]
+        `insert into public.order_items (order_id, ${columns.join(', ')})
+         values (${placeholders})`,
+        params
       );
     }
 
@@ -295,9 +478,14 @@ async function expireUnpaidOrders(minutes) {
 // ---------------------------------------------------------------------------
 // These replace the PostgREST embeds the routes used to rely on
 // (`select=*, order_items(*, products(*))`). The response shapes are identical:
-// each order carries `order_items`, and each item carries its `products` object
-// (or null when the product was deleted, because order_items.product_id is set
-// to null on product deletion).
+// each order carries `order_items`, and each item carries its `products` object.
+// Every item also carries `product_snapshot`: the public product page as it was
+// when the order was placed (see lineProductSnapshot), which is what the order
+// pages render - a later rename, reprice or spec edit does not rewrite history.
+// When the product row is gone (deleted after the order was placed) `products`
+// is built from that snapshot instead of being null, so order history keeps the
+// name, photo, price and specs the customer actually bought.
+// `deleted: true` marks the reference as dead - Shopify's `productExists` flag.
 
 const PRODUCT_FULL = 'to_jsonb(p)';
 // What the admin order list needs per item: enough to name and picture the
@@ -305,13 +493,39 @@ const PRODUCT_FULL = 'to_jsonb(p)';
 const PRODUCT_BRIEF =
   "jsonb_build_object('id', p.id, 'name', p.name, 'slug', p.slug, 'image_url', p.image_url)";
 
+// The product shape for an order line whose product row is gone: the snapshot
+// the line took at checkout (the whole public product page, see
+// lineProductSnapshot), over the individual columns a line always had - those
+// still name, picture and size lines written before the snapshot column existed.
+// Price and the `deleted` flag come last so the price that was actually charged
+// wins over the catalogue price the snapshot recorded. Built here in JS rather
+// than in SQL so order reads never reference a column that may not exist yet
+// (the schema is applied by hand: see lineSnapshotColumnReady).
+function historicProduct(item) {
+  if (!item || !cleanText(item.product_name)) return null;
+  const columns = {};
+  const put = (key, value) => {
+    const text = cleanText(value);
+    if (text) columns[key] = text;
+  };
+  put('name', item.product_name);
+  put('slug', item.product_slug);
+  put('sku', item.product_sku);
+  put('brand', item.product_brand);
+  put('size', item.product_size);
+  put('color', item.product_color);
+  put('image_url', item.product_image_url);
+  const snapshot = isPlainObject(item.product_snapshot) ? item.product_snapshot : {};
+  return { ...columns, ...snapshot, id: null, price: item.price, deleted: true };
+}
+
 // Attaches `order_items` (each with its product) to plain order rows.
 async function attachOrderItems(orders, productShape = PRODUCT_FULL) {
   const list = Array.isArray(orders) ? orders : [];
   if (list.length === 0) return list;
   const items = await db.query(
     `select oi.*,
-            case when p.id is null then null else ${productShape} end as products
+            case when p.id is not null then ${productShape} end as products
        from public.order_items oi
        left join public.products p on p.id = oi.product_id
       where oi.order_id = any($1::uuid[])
@@ -320,6 +534,9 @@ async function attachOrderItems(orders, productShape = PRODUCT_FULL) {
   );
   const byOrder = new Map();
   for (const item of items) {
+    // The product row is gone (deleted after the order): answer with the line's
+    // own snapshot instead of null.
+    if (!item.products) item.products = historicProduct(item);
     if (!byOrder.has(item.order_id)) byOrder.set(item.order_id, []);
     byOrder.get(item.order_id).push(item);
   }
@@ -376,6 +593,13 @@ async function getOrderForVerify(actor, { orderId, reference }) {
 
 module.exports = {
   createOrder,
+  linePhotoUrl,
+  resolveLinePhoto,
+  lineProductSnapshot,
+  swatchList,
+  historicProduct,
+  lineSnapshotColumnReady,
+  LINE_COLUMNS,
   setOrderStatus,
   expireUnpaidOrders,
   listOrdersForUser,

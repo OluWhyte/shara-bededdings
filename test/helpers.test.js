@@ -125,7 +125,7 @@ const CATALOGUE = [
     show_on_homepage: true,
     homepage_sections: ['best_of_sale'],
     category_id: 'cat-1',
-    categories: { name: 'Sheet Sets', slug: 'sheet-sets' },
+    categories: { name: 'Bedsheets', slug: 'bedsheets' },
     created_at: '2026-01-04T00:00:00Z'
   },
   {
@@ -144,7 +144,7 @@ const CATALOGUE = [
     show_on_homepage: false,
     homepage_sections: [],
     category_id: 'cat-1',
-    categories: { name: 'Sheet Sets', slug: 'sheet-sets' },
+    categories: { name: 'Bedsheets', slug: 'bedsheets' },
     created_at: '2026-01-05T00:00:00Z'
   },
   {
@@ -180,7 +180,7 @@ const CATALOGUE = [
     show_on_homepage: true,
     homepage_sections: ['shop_the_look'],
     category_id: 'cat-3',
-    categories: { name: 'Interior Decor', slug: 'interior-decor' },
+    categories: { name: 'Combos & Bundles', slug: 'combos-bundles' },
     created_at: '2026-01-03T00:00:00Z'
   },
   {
@@ -245,7 +245,7 @@ test('parseCatalogQuery normalises lists, flags, sorting and pagination bounds',
 });
 
 test('queryProductCatalogue filters by category, search, attributes and facets', () => {
-  const byCategory = queryProductCatalogue(CATALOGUE, { category: 'sheet-sets' });
+  const byCategory = queryProductCatalogue(CATALOGUE, { category: 'bedsheets' });
   assert.equal(byCategory.total, 2);
   assert.deepEqual(byCategory.items.map((item) => item.id), ['p2', 'p1']);
   assert.deepEqual(
@@ -282,7 +282,7 @@ test('queryProductCatalogue filters by category, search, attributes and facets',
   );
 
   // Facets are computed before the shopper's attribute narrowing.
-  const narrowed = queryProductCatalogue(CATALOGUE, { category: 'sheet-sets', material: '100% Linen' });
+  const narrowed = queryProductCatalogue(CATALOGUE, { category: 'bedsheets', material: '100% Linen' });
   assert.equal(narrowed.total, 1);
   assert.equal(narrowed.items[0].id, 'p2');
   assert.equal(narrowed.facets.materials.length, 2);
@@ -1351,4 +1351,195 @@ test('GET /api/cron/expire-orders refuses callers without the cron secret', asyn
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
     server.close();
   }
+});
+
+// The photo an order line keeps, i.e. the picture the customer was shown. The
+// product page picks it the same way: chosen colour's swatch photo, then the
+// hero, then the first gallery photo, then any colour photo. The hero column is
+// optional on create, so an admin product can have only gallery/swatch photos.
+test('an order line snapshots the photo the product page was showing', () => {
+  const { linePhotoUrl } = require('../orders');
+
+  const hero = 'https://cdn.test/hero.jpg';
+  const ivory = 'https://cdn.test/ivory.jpg';
+  const black = 'https://cdn.test/black.jpg';
+  const product = {
+    image_url: hero,
+    color_variants: [
+      { name: 'Ivory', hex: '#fffff0', image_url: ivory },
+      { name: 'Black', hex: '#000000', image_url: black }
+    ]
+  };
+
+  // No colour picked: the hero, exactly like the product card.
+  assert.equal(linePhotoUrl(product, {}), hero);
+  // A picked colour that has its own photo wins over the hero (Shopify's
+  // "variant image" rule). Case and the British spelling of the key both work.
+  assert.equal(linePhotoUrl(product, { color: 'ivory' }), ivory);
+  assert.equal(linePhotoUrl(product, { colour: 'Black' }), black);
+  // A colour with no photo of its own falls back to the hero, not to nothing.
+  assert.equal(linePhotoUrl(product, { color: 'Sage' }), hero);
+
+  // No hero (image_url is optional on create): first gallery photo.
+  const galleryOnly = { image_url: null, color_variants: [] };
+  assert.equal(linePhotoUrl(galleryOnly, {}, ['https://cdn.test/g1.jpg', 'g2']), 'https://cdn.test/g1.jpg');
+  // No hero and no gallery: a colour photo is still a picture of the product.
+  assert.equal(linePhotoUrl({ image_url: null, color_variants: product.color_variants }, {}), ivory);
+  // A product with no photo anywhere keeps a null photo rather than a wrong one.
+  assert.equal(linePhotoUrl({ image_url: '   ', color_variants: [] }, {}, []), null);
+});
+
+test('resolveLinePhoto reads the gallery only when the product row has no photo', async () => {
+  const { resolveLinePhoto } = require('../orders');
+
+  const queries = [];
+  const client = {
+    async query(sql, params) {
+      queries.push({ sql, params });
+      return { rows: [{ url: 'https://cdn.test/gallery-first.jpg' }, { url: 'https://cdn.test/later.jpg' }] };
+    }
+  };
+
+  // Hero present: no extra round trip, the row is enough.
+  const withHero = await resolveLinePhoto(client, { id: 'p1', image_url: 'h', color_variants: [] }, {});
+  assert.equal(withHero, 'h');
+  assert.equal(queries.length, 0);
+
+  // Gallery-only product: one query, primary row first, then sort order.
+  const fromGallery = await resolveLinePhoto(
+    client,
+    { id: 'p2', image_url: null, color_variants: [] },
+    {}
+  );
+  assert.equal(fromGallery, 'https://cdn.test/gallery-first.jpg');
+  assert.equal(queries.length, 1);
+  assert.deepEqual(queries[0].params, ['p2']);
+  assert.match(queries[0].sql, /from public\.product_images\s+where product_id = \$1/);
+  assert.match(queries[0].sql, /order by is_primary desc, sort_order asc/);
+});
+
+// The whole public product page, frozen onto the line. The admin can add any of
+// these details (specs, description, care, swatches, category) and the order
+// must keep them; anything left blank is simply absent, and nothing the
+// storefront hides (stock, flags, reviews) is stored.
+test('an order line snapshots every public detail of the product', () => {
+  const { lineProductSnapshot } = require('../orders');
+
+  const snapshot = lineProductSnapshot(
+    {
+      name: 'Ivory Stripe Sheet',
+      slug: 'ivory-stripe-sheet',
+      sku: '   ',
+      brand: 'Shara',
+      category_name: 'Beddings',
+      short_description: '',
+      description: 'Long-staple cotton in a woven stripe.',
+      material: null,
+      size: 'King',
+      color: 'Ivory',
+      pattern: 'Striped',
+      care_instructions: 'Machine wash cold.',
+      thread_count: 400,
+      price: '12500.00',
+      compare_at_price: '15000.00',
+      currency: 'NGN',
+      stock_quantity: 4,
+      is_active: true,
+      is_featured: false,
+      show_on_homepage: true,
+      color_variants: [
+        { name: 'Ivory', hex: '#f4f1ea', image_url: 'https://cdn.test/a-gallery-1.jpg' },
+        { name: 'ivory', hex: '#000000' },
+        { name: '  ' },
+        null,
+        { name: 'Grey' }
+      ]
+    },
+    'https://cdn.test/a-gallery-1.jpg'
+  );
+
+  assert.deepEqual(snapshot, {
+    name: 'Ivory Stripe Sheet',
+    slug: 'ivory-stripe-sheet',
+    brand: 'Shara',
+    category: 'Beddings',
+    description: 'Long-staple cotton in a woven stripe.',
+    size: 'King',
+    color: 'Ivory',
+    pattern: 'Striped',
+    care_instructions: 'Machine wash cold.',
+    image_url: 'https://cdn.test/a-gallery-1.jpg',
+    thread_count: 400,
+    price: 12500,
+    compare_at_price: 15000,
+    currency: 'NGN',
+    // Duplicate and nameless swatches are dropped, the rest keep name/hex/photo.
+    color_variants: [
+      { name: 'Ivory', hex: '#f4f1ea', image_url: 'https://cdn.test/a-gallery-1.jpg' },
+      { name: 'Grey' }
+    ]
+  });
+
+  // The blanks are missing keys, not nulls, and hidden columns never leak in.
+  for (const key of ['sku', 'short_description', 'material', 'stock_quantity', 'is_active', 'is_featured', 'show_on_homepage']) {
+    assert.ok(!(key in snapshot), `snapshot should not carry ${key}`);
+  }
+
+  // A product the admin barely filled in snapshots only what exists - no hero,
+  // no specs, no swatches: just the name the line already had to have.
+  assert.deepEqual(lineProductSnapshot({ name: 'Plain', color_variants: [] }, null), {
+    name: 'Plain'
+  });
+});
+
+// A line whose product row was deleted answers with its own snapshot, flagged as
+// a dead reference (Shopify's productExists) - the columns are the fallback for
+// lines written before the snapshot column existed.
+test('a deleted product still answers from the line snapshot', () => {
+  const { historicProduct } = require('../orders');
+
+  const line = {
+    product_name: 'Ivory Stripe Sheet',
+    product_slug: 'ivory-stripe-sheet',
+    product_sku: null,
+    product_brand: 'Shara',
+    product_size: 'King',
+    product_color: 'Ivory',
+    product_image_url: 'https://cdn.test/a-gallery-1.jpg',
+    price: 11999,
+    product_snapshot: {
+      name: 'Ivory Stripe Sheet',
+      material: 'Cotton',
+      thread_count: 400,
+      care_instructions: 'Machine wash cold.',
+      color_variants: [{ name: 'Ivory', hex: '#f4f1ea' }],
+      price: 12500,
+      image_url: 'https://cdn.test/a-gallery-1.jpg'
+    }
+  };
+
+  const product = historicProduct(line);
+  assert.equal(product.id, null);
+  assert.equal(product.deleted, true);
+  // The snapshot carries the detail the columns never had…
+  assert.equal(product.material, 'Cotton');
+  assert.equal(product.thread_count, 400);
+  assert.equal(product.care_instructions, 'Machine wash cold.');
+  assert.deepEqual(product.color_variants, [{ name: 'Ivory', hex: '#f4f1ea' }]);
+  // …and the price that was charged wins over the catalogue price it recorded.
+  assert.equal(product.price, 11999);
+  // Column values stand when the snapshot does not carry the key.
+  assert.equal(product.brand, 'Shara');
+  assert.equal(product.size, 'King');
+  assert.equal(product.slug, 'ivory-stripe-sheet');
+
+  // A line written before product_snapshot existed still names itself.
+  const { product_snapshot: _ignored, ...legacy } = line;
+  const old = historicProduct(legacy);
+  assert.equal(old.name, 'Ivory Stripe Sheet');
+  assert.equal(old.size, 'King');
+  assert.equal(old.image_url, 'https://cdn.test/a-gallery-1.jpg');
+  assert.equal(old.deleted, true);
+  // No name and no snapshot: there is nothing truthful to show, so null.
+  assert.equal(historicProduct({ product_name: null, price: 1 }), null);
 });

@@ -58,13 +58,13 @@ AffordableComfort (affordablecomfort.ng)
 **Tables Created (13 tables):**
 
 1. **profiles** - Extends `auth.users` with user data (name, phone and saved default delivery address as `address` JSONB)
-2. **categories** - Product categories (Sheet Sets, Duvets, Pillows, Towels, etc.)
+2. **categories** - The shop's own category list, in display order: Bedsheets, Duvet Sets, Mattresses, Mattress Toppers, Mattress Protectors, Pillows, Towels, Blankets, Rugs & Mats, Curtains, Window Blinds, Combos & Bundles (seeded by `supabase/seed.sql`, extensible from the admin product form)
 3. **products** - Main product catalog with bedding specifications (size, material, thread count, colors) and colour swatches tagged to photos
 4. **product_sections** - Curated homepage placements (`best_of_sale`, `new_trending`, `shop_the_look`)
 5. **product_images** - Product image gallery with primary/secondary flags
 6. **cart_items** - Shopping cart (user-based and session-based)
 7. **orders** - Order records with payment status, delivery address and the delivery fee charged
-8. **order_items** - Individual items within each order
+8. **order_items** - Individual items within each order, each snapshotting the product as sold (`product_name`, `product_slug`, `product_sku`, `product_brand`, `product_size`, `product_color`, `product_image_url`, `price`) so a deleted product still renders in order history; the photo is the single one the customer was shown (chosen colour's swatch photo, else the hero, else the first gallery photo). `product_snapshot` (jsonb) keeps the rest of the public product page as it was at checkout — category, description, size/colour/material/thread count/pattern, care instructions, price + compare-at + currency, colour swatches — with blank fields left out and hidden ones (stock, flags, reviews) never stored; the order pages render from it, so editing or deleting the product later cannot rewrite an order
 9. **size_guide** - Size specifications by category and dimension
 10. **material_info** - Care instructions by material type
 11. **reviews** - Product reviews and testimonials
@@ -213,7 +213,8 @@ category navigation.
 | `GET /api/admin/products` | All products, including inactive |
 | `POST /api/admin/products` | Create product, multipart, optional `image` → Storage |
 | `PUT /api/admin/products/:id` | Partial update, optional new `image` |
-| `DELETE /api/admin/products/:id` | Delete product |
+| `POST /api/admin/categories` | Create a category from the product form (`{ name }`); the slug is derived from the name |
+| `DELETE /api/admin/products/:id` | Delete product (orders keep the name, photo and price they were bought with; the one photo a line shows stays in Storage, the rest of the product's photos are removed) |
 | `GET /api/admin/orders` | All orders with items + product details |
 | `PUT /api/admin/orders/:id/status` | Update `status` / `payment_status` |
 | `DELETE /api/admin/products/:id/images/:imageId` | Remove a gallery photo (row + Storage object) |
@@ -452,7 +453,7 @@ order row, so delete the test orders afterwards.
 | `src/pages/orders.tsx` | Order history with status, line items, totals and address |
 | `src/pages/admin/login.tsx` | Dedicated admin sign-in (`/admin/login`); rejects non-admin accounts |
 | `src/pages/admin/dashboard.tsx` | Admin overview (`/admin/dashboard`): stats, recent orders, low stock, quick actions |
-| `src/pages/admin/products.tsx` | Admin products (`/admin/products`): product CRUD. The form shows only the card/homepage essentials (name, category, short description, price, stock, photo, visibility); size, colour, material, care, full description, slug, brand, SKU, gallery photos, colour swatches and homepage carousels are folded into a collapsed "More details for the product page" section and are all optional |
+| `src/pages/admin/products.tsx` | Admin products (`/admin/products`): product CRUD. The form shows only the card/homepage essentials (name, category, short description, price, stock, photo, visibility); size, colour, material, care, full description, slug, brand, SKU, gallery photos, colour swatches and homepage carousels are folded into a collapsed "More details for the product page" section and are all optional. The Category dropdown carries the shop's categories plus "+ New category…", which swaps in a text input and creates the category (`POST /api/admin/categories`) so a product never has to be filed under a category that does not fit |
 | `src/pages/admin/orders.tsx` | Admin orders (`/admin/orders`): order + payment status updates |
 | `src/pages/admin/users.tsx` | Admin users (`/admin/users`): searchable account list, per-user profile editor, order/review history and role promote/demote |
 | `src/pages/admin/landing.tsx` | Admin landing editor (`/admin/landing`): hero, banner, headings, video CTA + image uploads |
@@ -667,7 +668,7 @@ stay valid, so nothing breaks while DNS propagates.
 ```bash
 BASE=https://api.affordablecomfort.ng
 curl -s $BASE/api/health          # {"status":"ok",...}
-curl -s $BASE/api/categories      # 7 rows - this proves it reached Supabase
+curl -s $BASE/api/categories      # 12 rows - this proves it reached Supabase
 curl -s -o /dev/null -w '%{http_code}\n' $BASE/api/cart              # 401
 curl -s -o /dev/null -w '%{http_code}\n' $BASE/api/admin/products    # 401
 ```
@@ -865,7 +866,9 @@ All three need the root `.env` (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`) and
      `account_roles` / `account_directory` views and the drops of the old
      triggers/functions (no triggers, no stored procedures: the API owns every
      operation)
-   - `supabase/seed.sql` — 7 categories, size guide, material care
+   - `supabase/seed.sql` — the 12 shop categories (plus the in-place upgrade for
+     the older list: products are re-filed and retired categories removed),
+     size guide, material care
    - `supabase/api_role.sql` — creates the API's own login role `app_api` (set a
      real password first)
    - `supabase/policies.sql` — **RLS, revokes, the `app_api` grants and RLS

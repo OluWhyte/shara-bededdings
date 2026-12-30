@@ -15,6 +15,7 @@ import {
 } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { describeError, formError, type FriendlyError } from '@/lib/errors';
+import { lineName } from '@/lib/orderLine';
 import { orderStatusTone, paymentStatusTone } from '@/lib/status';
 
 const USER_ROLES = ['customer', 'admin'];
@@ -400,7 +401,11 @@ function UserHistoryPanel({ detail, isSelf, authedFetch, onChanged }: DetailPane
                   {(order.order_items ?? []).map((item) => (
                     <li key={item.id} className="flex justify-between gap-4 py-1">
                       <span className="min-w-0 break-words text-muted">
-                        {item.products?.name ?? 'Product no longer available'} × {item.quantity}
+                        {lineName(item, 'Product no longer available')}
+                        {item.products?.deleted && (
+                          <span className="ml-2 text-xs text-faint">no longer sold</span>
+                        )}{' '}
+                        × {item.quantity}
                       </span>
                       <span className="shrink-0">
                         {formatPrice(toNumber(item.price) * item.quantity, order.currency)}

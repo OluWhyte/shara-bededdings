@@ -5,6 +5,7 @@ import Alert from '@/components/ui/Alert';
 import Button from '@/components/ui/Button';
 import Card from '@/components/ui/Card';
 import EmptyState from '@/components/ui/EmptyState';
+import Tooltip from '@/components/ui/Tooltip';
 import {
   Checkbox,
   FileInput,
@@ -998,6 +999,7 @@ export default function AdminProductsPage() {
               </label>
               <label className={fieldLabelClass}>
                 Price ({currencySymbol(form.currency)}) *
+                <Tooltip tip={editingVariantCount > 0 ? `The cheapest of its ${editingVariantCount} ${editingVariantCount === 1 ? 'variant' : 'variants'} — each one charges its own price. Change them with "Variants".` : 'The price customers pay. Sold in sizes or colours? Add each one as a variant with its own price and stock.'} />
                 <Input
                   required
                   type="number"
@@ -1009,16 +1011,10 @@ export default function AdminProductsPage() {
                   readOnly={editingVariantCount > 0}
                   onChange={(e) => updateForm('price', e.target.value)}
                 />
-                <span className="mt-1 block text-xs font-normal text-faint">
-                  {editingVariantCount > 0
-                    ? `The cheapest of its ${editingVariantCount} ${
-                        editingVariantCount === 1 ? 'variant' : 'variants'
-                      } — each one charges its own price. Change them with “Variants”.`
-                    : 'The price customers pay. Sold in sizes or colours? Add each one as a variant, with its own price and stock.'}
-                </span>
               </label>
               <label className={fieldLabelClass}>
                 Old price ({currencySymbol(form.currency)})
+                <Tooltip tip="Leave blank if not on sale. Shown crossed out when higher than the selling price." />
                 <Input
                   type="number"
                   min={0}
@@ -1028,12 +1024,10 @@ export default function AdminProductsPage() {
                   value={form.compare_at_price}
                   onChange={(e) => updateForm('compare_at_price', e.target.value)}
                 />
-                <span className="mt-1 block text-xs font-normal text-faint">
-                  Leave blank if not on sale. Shown crossed out when higher than Price.
-                </span>
               </label>
               <label className={fieldLabelClass}>
                 Stock
+                {editingVariantCount > 0 && <Tooltip tip="Total across all variants — each variant keeps its own stock." />}
                 <Input
                   type="number"
                   min={0}
@@ -1041,11 +1035,6 @@ export default function AdminProductsPage() {
                   readOnly={editingVariantCount > 0}
                   onChange={(e) => updateForm('stock_quantity', e.target.value)}
                 />
-                {editingVariantCount > 0 && (
-                  <span className="mt-1 block text-xs font-normal text-faint">
-                    Total across the variants — each one keeps its own stock.
-                  </span>
-                )}
               </label>
             </div>
             <label className={fieldLabelClass}>
@@ -1080,13 +1069,6 @@ export default function AdminProductsPage() {
                   <span className="ml-2 text-xs font-normal text-faint">
                     optional — looks only
                   </span>
-                </p>
-                <p className="mt-1 text-xs text-faint">
-                  Which colours the product comes in is decided by its variants (“Variants” on the
-                  product list). This block only decides how each colour name looks: its swatch
-                  colour and the photo a shopper sees when they click it. Type the names exactly as
-                  you typed them on the variants; anything you leave out still shows a colour dot,
-                  just without its own photo. Up to {MAX_COLOR_VARIANTS}.
                 </p>
               </div>
               <Button
@@ -1231,21 +1213,13 @@ export default function AdminProductsPage() {
                 onChange={(e) => updateForm('show_on_homepage', e.target.checked)}
               />
               Show on homepage
+              <Tooltip tip="Untick to hide from all homepage sections and grids. Product stays active in categories and on its own page." />
             </label>
           </div>
-          <p className="mt-2 text-xs text-faint">
-            Untick &ldquo;Show on homepage&rdquo; to hide this product from all homepage sections and
-            the homepage product grid. It stays active in categories and on its product page.
-          </p>
           {/* ── Deep details: only shown on the product page. All optional. ── */}
           <details className="mt-5 rounded-control border border-line">
             <summary className="cursor-pointer select-none px-3 py-3 text-sm font-medium text-label">
               More details for the product page (optional)
-              <span className="mt-1 block text-xs font-normal text-faint">
-                Size, colour, material, care instructions, full description, brand, SKU, slug,
-                gallery photos and homepage carousels. Anything left blank is simply not shown on
-                the storefront.
-              </span>
             </summary>
             <div className="border-t border-line px-3 pb-4 pt-4">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -1260,12 +1234,8 @@ export default function AdminProductsPage() {
                 </label>
                 <label className={fieldLabelClass}>
                   Size (only when you sell one size)
+                <Tooltip tip="For a listing sold as a single item. If sold in multiple sizes or colours, use variants instead — each variant has its own price and stock." />
                   <Input value={form.size} onChange={(e) => updateForm('size', e.target.value)} placeholder="Queen" />
-                  <span className="mt-1 block text-xs font-normal text-faint">
-                    Shown on the product page for a listing sold as one item. If it is sold in
-                    several sizes (or colours), add them as variants on the product list instead —
-                    each variant carries its own price and stock.
-                  </span>
                 </label>
                 <label className={fieldLabelClass}>
                   Colour
@@ -1273,6 +1243,7 @@ export default function AdminProductsPage() {
                 </label>
                 <label className={fieldLabelClass}>
                   Material
+                  <Tooltip tip="Type any material or leave blank. Suggestions come from existing products." />
                   <Input
                     list="product-material-options"
                     value={form.material}
@@ -1284,9 +1255,6 @@ export default function AdminProductsPage() {
                       <option key={material} value={material} />
                     ))}
                   </datalist>
-                  <span className="mt-1 block text-xs text-faint">
-                    Type any material, or leave it blank. Suggestions come from existing products.
-                  </span>
                 </label>
                 <label className={fieldLabelClass}>
                   Thread count
@@ -1298,6 +1266,7 @@ export default function AdminProductsPage() {
                 </label>
                 <label className={fieldLabelClass}>
                   Low stock threshold
+                  <Tooltip tip="Show a low-stock warning on the product page when stock falls to or below this number." />
                   <Input type="number" min={0} value={form.low_stock_threshold} onChange={(e) => updateForm('low_stock_threshold', e.target.value)} />
                 </label>
                 <label className={`${fieldLabelClass} sm:col-span-2`}>
@@ -1306,14 +1275,12 @@ export default function AdminProductsPage() {
                 </label>
                 <label className={fieldLabelClass}>
                   Slug
+                  <Tooltip tip="The product URL path. Auto-filled from the name — only edit if you need a custom URL." />
                   <Input
                     value={form.slug}
                     onChange={(e) => updateForm('slug', e.target.value)}
                     placeholder="egyptian-cotton-sheet-set"
                   />
-                  <span className="mt-1 block text-xs text-faint">
-                    The product URL. Filled from the name as you type.
-                  </span>
                 </label>
                 <label className={fieldLabelClass}>
                   Brand
@@ -1331,6 +1298,7 @@ export default function AdminProductsPage() {
               <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <label className={`${fieldLabelClass} sm:col-span-2`}>
                   Gallery photos (up to 6)
+                  <Tooltip tip="Up to 6 extra photos shown on the product detail page." />
                   <div className="mt-1 flex items-center gap-2">
                     <div className={`relative flex h-20 w-20 shrink-0 items-center justify-center rounded-control border-2 border-dashed transition-colors cursor-pointer ${galleryFiles.length > 0 ? 'border-ink bg-canvas' : 'border-line-strong hover:border-ink hover:bg-canvas'}`}>
                       <input
@@ -1438,13 +1406,6 @@ export default function AdminProductsPage() {
                   <p className="mt-4 text-sm text-faint">Loading…</p>
                 )}
 
-                <p className="mt-3 text-xs text-faint">
-                  One row per thing you sell: a size, a colour, or a size in a colour. Each row has
-                  its own price and its own stock, so Queen can cost more than Double and sell out
-                  on its own. The product&apos;s own price and stock follow the cheapest row and
-                  their total. With no rows the product is sold as one item at its own price.
-                </p>
-
                 {variantError && (
                   <Alert tone="error" className="mt-3">
                     <span className="font-medium">{variantError.title}</span>
@@ -1492,10 +1453,6 @@ export default function AdminProductsPage() {
                         />
                       </label>
                     </div>
-                    <p className="mt-1 text-xs text-faint">
-                      Fill in both to sell Queen in Ivory as its own row, or just one of them for a
-                      product sold in sizes only (or colours only).
-                    </p>
                     <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <label className={fieldLabelClass}>
                         Price ({currencySymbol(variantProduct.currency)}) *
@@ -1542,9 +1499,6 @@ export default function AdminProductsPage() {
                           onChange={(e) => updateVariantDraft({ stock: e.target.value })}
                           placeholder="0"
                         />
-                        <span className="mt-1 block text-xs font-normal text-faint">
-                          0 lists it as sold out. Only this variant counts down when it sells.
-                        </span>
                       </label>
                     </div>
                     <div className="mt-4 flex flex-wrap gap-3">
@@ -1674,7 +1628,9 @@ export default function AdminProductsPage() {
                     {sectionLabels ? ` · ${sectionLabels}` : ''}
                   </p>
                 </div>
-                <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto">
+                {/* Full width until the row can hold the actions beside the text:
+                    sm:w-auto squeezed the middle column at ~1000px. */}
+                <div className="flex w-full flex-wrap items-center gap-3 xl:w-auto">
                   <label className="flex items-center gap-2 whitespace-nowrap text-sm">
                     <Checkbox
                       checked={product.show_on_homepage !== false}

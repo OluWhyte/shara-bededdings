@@ -1050,7 +1050,7 @@ export default function AdminProductsPage() {
             </div>
             <label className={fieldLabelClass}>
               {editingId ? 'Replace main photo' : 'Main photo'}
-              <div className={`relative mt-1 flex items-center gap-3 rounded-control border-2 border-dashed px-3 py-2 transition-colors cursor-pointer ${imageFile ? 'border-ink bg-canvas' : 'border-line-strong hover:border-ink hover:bg-canvas'}`}>
+              <div className={`relative mt-1 flex h-20 w-20 items-center justify-center rounded-control border-2 border-dashed transition-colors cursor-pointer ${imageFile ? 'border-ink bg-canvas' : 'border-line-strong hover:border-ink hover:bg-canvas'}`}>
                 <input
                   type="file"
                   accept="image/*"
@@ -1058,18 +1058,12 @@ export default function AdminProductsPage() {
                   onChange={(e) => setImageFile(e.target.files?.[0] ?? null)}
                 />
                 {heroPreviewUrl ? (
-                  <img src={heroPreviewUrl} alt="Main photo preview" className="h-12 w-12 shrink-0 rounded-control object-cover" />
+                  <img src={heroPreviewUrl} alt="Main photo preview" className="h-full w-full rounded-control object-cover" />
                 ) : (
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" className="h-8 w-8 shrink-0 text-faint" aria-hidden>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" className="h-7 w-7 text-faint" aria-hidden>
                     <rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" />
                   </svg>
                 )}
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-ink truncate">
-                    {imageFile ? imageFile.name : 'Click or drag to upload'}
-                  </p>
-                  <p className="text-xs text-faint">PNG, JPG, WebP — up to 4 MB</p>
-                </div>
               </div>
             </label>
           </div>
@@ -1337,27 +1331,21 @@ export default function AdminProductsPage() {
               <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <label className={`${fieldLabelClass} sm:col-span-2`}>
                   Gallery photos (up to 6)
-                  <div className={`relative mt-1 flex items-center gap-3 rounded-control border-2 border-dashed px-3 py-2 transition-colors cursor-pointer ${galleryFiles.length > 0 ? 'border-ink bg-canvas' : 'border-line-strong hover:border-ink hover:bg-canvas'}`}>
-                    <input
-                      type="file"
-                      accept="image/*"
-                      multiple
-                      className="absolute inset-0 cursor-pointer opacity-0"
-                      onChange={(e) => setGalleryFiles(Array.from(e.target.files ?? []).slice(0, 6))}
-                    />
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" className="h-8 w-8 shrink-0 text-faint" aria-hidden>
-                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" />
-                    </svg>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium text-ink">
-                        {galleryFiles.length > 0
-                          ? `${galleryFiles.length} file${galleryFiles.length > 1 ? 's' : ''} selected`
-                          : 'Click or drag to upload gallery photos'}
-                      </p>
-                      <p className="text-xs text-faint">Up to 6 photos. Shown on the product detail page.</p>
+                  <div className="mt-1 flex items-center gap-2">
+                    <div className={`relative flex h-20 w-20 shrink-0 items-center justify-center rounded-control border-2 border-dashed transition-colors cursor-pointer ${galleryFiles.length > 0 ? 'border-ink bg-canvas' : 'border-line-strong hover:border-ink hover:bg-canvas'}`}>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        className="absolute inset-0 cursor-pointer opacity-0"
+                        onChange={(e) => setGalleryFiles(Array.from(e.target.files ?? []).slice(0, 6))}
+                      />
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" className="h-7 w-7 text-faint" aria-hidden>
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" />
+                      </svg>
                     </div>
                     {galleryFiles.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 shrink-0">
+                      <div className="flex flex-wrap gap-1.5">
                         {newGalleryPreviews.map((url, i) => (
                           // eslint-disable-next-line @next/next/no-img-element
                           <img key={i} src={url} alt={`Gallery ${i + 1}`} className="h-10 w-10 rounded-control object-cover ring-1 ring-line" />
@@ -1667,7 +1655,9 @@ export default function AdminProductsPage() {
                     />
                   ) : null}
                 </div>
-                <div className="min-w-0 flex-1 break-words">
+                {/* min-w keeps the name readable: without it the action group below
+                    (now including Variants) squeezes this block down to one letter per line. */}
+                <div className="min-w-[11rem] flex-1 break-words">
                   <p className="font-medium">{product.name}</p>
                   <p className="text-xs text-faint">
                     {product.slug} · {product.sku || 'no SKU'} ·{' '}
